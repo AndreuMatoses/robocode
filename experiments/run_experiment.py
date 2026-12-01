@@ -234,6 +234,24 @@ def _main(cfg: DictConfig) -> float:
     )
     approach = approach_ctor(primitives=primitives)
 
+    # GPU batch evaluation of the frozen program (see robocode.utils.batch_eval).
+    batch_cfg = cfg.get("batch_env")
+    batch_eval = bool(batch_cfg is not None and batch_cfg.get("eval", False))
+    if batch_eval:
+        if approach.per_instance or not hasattr(approach, "new_generated_instance"):
+            raise ValueError(
+                "batch_env.eval=true needs a generalized agentic approach "
+                "(one frozen GeneratedApproach program)"
+            )
+        # pylint: disable-next=import-outside-toplevel
+        from robocode.environments.batch_env import supports_batch
+
+        if not supports_batch(env):
+            raise ValueError(
+                f"batch_env.eval=true, but {type(env).__name__} has no GPU batch "
+                "version"
+            )
+
     num_eval = cfg.num_eval_tasks
 
     # A variable-count env sweeps its configured object counts evenly across the eval
@@ -305,7 +323,25 @@ def _main(cfg: DictConfig) -> float:
         )
         render = cfg.render_videos
         per_episode: list[dict[str, Any]] = []
-        for i, s in enumerate(eval_seeds):
+        if batch_eval:
+            # pylint: disable-next=import-outside-toplevel
+            from robocode.utils.batch_eval import run_batch_eval
+
+            if render:
+                logger.warning("render_videos is ignored by the GPU batch evaluation")
+            per_episode = run_batch_eval(
+                env,
+                approach,
+                eval_seeds,
+                eval_counts=eval_counts,
+                max_steps=cfg.max_steps,
+                timeout=cfg.eval_timeout,
+                worlds_per_batch=int(batch_cfg.worlds_per_batch),
+                physics_timestep=batch_cfg.physics_timestep,
+                device=batch_cfg.device,
+                policy_workers=batch_cfg.get("policy_workers"),
+            )
+        for i, s in enumerate([] if batch_eval else eval_seeds):
             logger.info("Evaluating episode %d/%d", i + 1, num_eval)
             count = eval_counts[i] if eval_counts is not None else None
             episode_max_steps = (
@@ -361,6 +397,9 @@ def _main(cfg: DictConfig) -> float:
         # the summary reports the two on different denominators and flags the run
         # incomplete. See summarize_eval_episodes.
         results = {**summarize_eval_episodes(per_episode), "per_episode": per_episode}
+        if batch_eval:
+            results["eval_backend"] = "gpu_batch"
+            results["batch_env"] = OmegaConf.to_container(batch_cfg, resolve=True)
         num_crashed = results["num_crashed_episodes"]
         if num_crashed:
             logger.warning(
@@ -389,7 +428,35 @@ def _main(cfg: DictConfig) -> float:
     # skipped: re-running them spends eval-time agent budget per seed, which is
     # a different (paid) measurement rather than a free replay.
     determinism_num = cfg.get("determinism_check_num_episodes", 10)
-    if not approach.per_instance and determinism_num > 0:
+    if batch_eval and determinism_num > 0:
+        # pylint: disable-next=import-outside-toplevel
+        from robocode.utils.batch_eval import run_batch_determinism_check
+
+        logger.info(
+            "Running determinism check in GPU batches: %d eval episodes twice",
+            min(determinism_num, num_eval),
+        )
+        results.update(
+            run_batch_determinism_check(
+                env,
+                approach,
+                eval_seeds,
+                num_episodes=determinism_num,
+                eval_counts=eval_counts,
+                max_steps=cfg.max_steps,
+                timeout=cfg.eval_timeout,
+                worlds_per_batch=int(batch_cfg.worlds_per_batch),
+                physics_timestep=batch_cfg.physics_timestep,
+                device=batch_cfg.device,
+                policy_workers=batch_cfg.get("policy_workers"),
+            )
+        )
+        logger.info(
+            "Determinism check: %.3f agreement over %d replayed episodes",
+            results["determinism_check_agreement_rate"],
+            results["determinism_check_num_episodes"],
+        )
+    elif not approach.per_instance and determinism_num > 0:
         logger.info(
             "Running determinism check: replaying %d eval episodes twice",
             min(determinism_num, num_eval),

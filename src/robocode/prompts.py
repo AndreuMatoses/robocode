@@ -280,6 +280,98 @@ def blackbox_interaction_spec(
     )
 
 
+# GPU batch environments (MuJoCo Warp), added to the blackbox prompt when the run
+# gives them to the agent. {state_kind} names what `batch.states(obs)` gives;
+# {eval_sentence} says where the frozen program is scored.
+_BATCH_ENV_SPEC_TEMPLATE = """\
+GPU BATCH ENVIRONMENTS. The host also has a GPU that simulates many copies \
+("worlds") of this task at the same time. Use it to test your policy on many \
+start states quickly:
+
+```python
+from env_client import make_batch_env
+
+with make_batch_env(num_worlds=256, {count_arg}seed=0) as batch:
+    obs = batch.reset()              # array, shape (num_worlds, obs_dim)
+    states = batch.states(obs)       # one state per world, {state_kind}
+    obs, reward, terminated, truncated = batch.step(actions)  # actions: (num_worlds, action_dim)
+    batch.reset(mask=terminated | truncated)  # worlds do NOT reset by themselves
+    result = batch.evaluate_approach("approach.py")  # solve rate over all worlds
+```
+
+Facts about batch environments:
+- One batch step advances all worlds by one control step. For small scenes this \
+is 10 to 100 times more environment steps per second than `make_env()`; for \
+scenes with many objects the gain is smaller. Making a batch takes some seconds \
+(up to a minute for scenes with many objects).
+- `batch.evaluate_approach(path)` runs one `GeneratedApproach` per world from a \
+full reset, the same way the evaluation harness does, and returns the solve rate \
+and, for each world, `solved`, `num_steps`, `policy_time_s`, and `error`. The \
+policy calls run on this machine, one world after the other, so the policy time, \
+not the simulation, sets the speed of a large batch.
+- `batch.reset()` puts world `i` into start state `i` of the batch, so a full \
+reset always gives the same start states. `batch.reset(mask)` puts each masked \
+world into a random start state of the batch. The start states of a batch are \
+not the same as those of `make_env().reset(seed=...)`.
+- All worlds of one batch have the SAME fixture layout (furniture poses); only \
+the objects and the robot start differently. Make batches with different seeds \
+to test different layouts.
+- Batches give state observations only. To look at world `i`, run \
+`make_env().render_state(state=batch.state(obs, i))` in a script: it renders that \
+state on the host and returns the path of a PNG that you can open with the Read \
+tool. This works inside subagents too, unlike the MCP tools.
+- The batch uses MuJoCo Warp on the GPU. Its physics is near the physics of \
+`make_env()` (CPU MuJoCo), but not identical: single trajectories drift apart.
+- At most {max_worlds} worlds per batch, and at most {max_open_batches} open \
+batches at a time over ALL your scripts and subagents. Close each batch when you \
+finish with it (use `with`), or other scripts cannot make one.
+- `approach.py` does not change: `GeneratedApproach` still controls ONE world, \
+and it must not import `env_client`.
+
+{eval_sentence}\
+"""
+
+_BATCH_EVAL_GPU = (
+    "The final evaluation runs your frozen `approach.py` in GPU batch "
+    "environments of this same kind (one `GeneratedApproach` per world, the "
+    "policy-time budget per world), so `batch.evaluate_approach` measures what is "
+    "scored."
+)
+_BATCH_EVAL_CPU = (
+    "The final evaluation runs your frozen `approach.py` in the single-world "
+    "environment of `make_env()` (CPU physics). Confirm the final policy with "
+    "`make_env()` too."
+)
+
+
+def batch_env_spec(
+    *,
+    max_worlds: int,
+    max_open_batches: int,
+    example_count: int | None,
+    gpu_eval: bool,
+) -> str:
+    """The prompt section on the GPU batch environments of ``env_client``.
+
+    *example_count* is an object count for the code example of a variable-count env (its
+    observations are object-centric states), or None for a fixed-count env (its
+    observations are vectors).
+    """
+    return _BATCH_ENV_SPEC_TEMPLATE.format(
+        count_arg=(
+            f"object_count={example_count}, " if example_count is not None else ""
+        ),
+        state_kind=(
+            "the same ObjectCentricState as make_env() gives"
+            if example_count is not None
+            else "the same vector as make_env() gives"
+        ),
+        max_worlds=max_worlds,
+        max_open_batches=max_open_batches,
+        eval_sentence=_BATCH_EVAL_GPU if gpu_eval else _BATCH_EVAL_CPU,
+    )
+
+
 # CDL-only set_state_note value for blackbox_interaction_spec.
 BLACKBOX_SET_STATE_NOTE = (
     " Use `set_state` to put the environment "
@@ -489,7 +581,7 @@ _AGENTIC_BLACKBOX = """\
 {scaffold_intro}
 {env_description_section}
 {blackbox_interaction_spec}
-{geometry_prompt}
+{batch_spec}{geometry_prompt}
 {interface_spec}
 {modular_code_prompt}{budget_stewardship}\
 """
@@ -828,6 +920,19 @@ GENPLAN_STRATEGY_PROMPT = (
 # ---------------------------------------------------------------------------
 
 
+# Added to the system prompt of blackbox runs with GPU batch environments. The MCP
+# fragment says that render_state has no arbitrary-state mode for object-centric
+# states; that is true of the MCP tool only. The env_client method renders any
+# state, a batch world too, and it also works in subagents.
+SYSTEM_BATCH_RENDER_NOTE = (
+    " RENDERING ANY STATE: whatever the limits of the MCP render_state tool, a test "
+    "script can render ANY state, including one world of a GPU batch: "
+    "`make_env().render_state(state=s)` renders the state `s` on the host and "
+    "returns the path of a PNG, which you can open with the Read tool. Unlike the "
+    "MCP tools, this works inside subagents too."
+)
+
+
 def build_system_prompt(
     *,
     intro: str,
@@ -840,6 +945,7 @@ def build_system_prompt(
     blackbox_strict: bool = False,
     per_instance_seed: int | None = None,
     per_instance_count: int | None = None,
+    batch_env: bool = False,
 ) -> str:
     """Compose a coding-agent system prompt from shared fragments.
 
@@ -848,7 +954,9 @@ def build_system_prompt(
     ``timeout``. Then the shared file-discipline and subagent fragments, the
     optional token-budget fragment (only when ``token_budget``), the backend
     suffix, and the optional MCP-tools fragments. ``object_centric`` drops the
-    flat-vector render mode.
+    flat-vector render mode. ``batch_env`` (blackbox runs with GPU batch
+    environments) adds :data:`SYSTEM_BATCH_RENDER_NOTE` after the MCP fragment;
+    without it the prompt is unchanged.
     """
     goal = generalization_goal(
         timeout,
@@ -877,6 +985,8 @@ def build_system_prompt(
             system_prompt += MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_BLACKBOX
         else:
             system_prompt += MCP_TOOLS_SYSTEM_PROMPT_SUFFIX
+    if batch_env and blackbox:
+        system_prompt += SYSTEM_BATCH_RENDER_NOTE
     return system_prompt
 
 
@@ -961,6 +1071,7 @@ def build_agentic_prompt(
     per_instance_seed: int | None = None,
     object_centric: bool = False,
     blackbox_strict: bool = False,
+    batch_spec: str = "",
 ) -> str:
     """Compose the monolithic-approach task prompt.
 
@@ -968,7 +1079,11 @@ def build_agentic_prompt(
     ``per_instance_seed`` only adds the budget-stewardship note. ``object_centric``
     selects the object-centric black-box interaction spec. With
     ``per_instance_seed=None`` and ``object_centric=False`` the output is unchanged.
+    ``batch_spec`` (from :func:`batch_env_spec`, blackbox only) follows the
+    interaction spec; empty adds nothing.
     """
+    if batch_spec and not blackbox:
+        raise ValueError("GPU batch environments need the blackbox env server")
     geometry_prompt = GEOMETRY_PROMPT if geometry else ""
     modular = MODULAR_CODE_PROMPT if modular_code else ""
     budget_stewardship = (
@@ -985,6 +1100,7 @@ def build_agentic_prompt(
                 set_state_note="",
                 strict=blackbox_strict,
             ),
+            batch_spec=f"\n{batch_spec}\n" if batch_spec else "",
             geometry_prompt=geometry_prompt,
             interface_spec=interface_spec,
             modular_code_prompt=modular,

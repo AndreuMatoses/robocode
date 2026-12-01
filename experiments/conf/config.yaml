@@ -22,6 +22,26 @@ eval_timeout: 60
 determinism_check_num_episodes: 10
 render_videos: false
 record_approach_history: false
+# GPU batch environments (MuJoCo Warp, kinder.make_batch) for the dynamic3d tasks
+# of the TidyBot and the Sprout. See third-party/kindergarden/docs/batch_envs.md.
+batch_env:
+  # Give the agent make_batch_env() in env_client (blackbox runs only).
+  agent: false
+  # Evaluate the frozen program in GPU batches instead of the sequential CPU loop.
+  eval: false
+  # Physics time step of the batches, in seconds. null: the batch default of the
+  # robot (TidyBot 0.002 s; the CPU environment uses 0.0005 s).
+  physics_timestep: null
+  # Limits of the agent's batches.
+  max_worlds: 1024
+  max_open_batches: 2
+  # Evaluation: episodes per batch. All worlds of a batch share one fixture layout.
+  worlds_per_batch: 25
+  # Evaluation: worker processes for the policy calls of the worlds. null:
+  # min(worlds_per_batch, CPU cores / 2). 0: all policies in the main process.
+  policy_workers: null
+  # Warp device, for example cuda:0. null: the Warp default.
+  device: null
 mcp_tools:
   - render_state
   - render_policy

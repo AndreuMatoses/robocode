@@ -15,3 +15,4 @@ autocompact_pct: 80
 blackbox: false  # hide env source; interact via host-side env server
 blackbox_strict: false  # with blackbox: generic image, reset/step only, import allowlist
 telemetry: false  # log the agent's env reset/set_state calls to a JSONL sink
+batch_env: ${batch_env}  # GPU batch environments; see config.yaml

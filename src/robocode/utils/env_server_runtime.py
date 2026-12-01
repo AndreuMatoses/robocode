@@ -48,8 +48,10 @@ from robocode.primitives.crv_motion_planning_grasp import (
 from robocode.rendering.render_state import render_state as render_state_fn
 from robocode.utils.env_server import (
     decode,
+    decode_b64_array,
     decode_registered_codec,
     encode,
+    encode_b64_array,
     serialize_space,
 )
 from robocode.utils.render_paths import safe_label, unique_path
@@ -148,6 +150,164 @@ _RENDER_LOCK = threading.Lock()
 # for a later collection to finalize on an unrelated thread. This lock additionally
 # keeps two threads from building or freeing GL contexts at the same time.
 _ENV_LIFECYCLE_LOCK = threading.Lock()
+
+# GPU batch environments (MuJoCo Warp). Each connection runs in its own thread, and
+# Warp records a CUDA graph when a batch is built: a kernel from another thread in
+# that time would break the capture. So one lock serializes all GPU work of all
+# batches (build, reset, step, close). Batches of different connections then share
+# the GPU in turns. The number of open batches is capped, because each one holds
+# GPU memory until its connection closes it.
+_GPU_LOCK = threading.Lock()
+_OPEN_BATCHES_LOCK = threading.Lock()
+_OPEN_BATCHES = [0]
+
+
+class _BatchSession:
+    """The GPU batch environment of one connection (at most one at a time)."""
+
+    def __init__(self, limits: dict[str, Any]) -> None:
+        self.limits = limits
+        self.batch: Any = None
+
+    def make(self, env: Any, request: dict[str, Any]) -> dict[str, Any]:
+        """Build a batch for this connection (replaces an open one)."""
+        # pylint: disable-next=import-outside-toplevel
+        from robocode.environments.batch_env import batch_state_layout, make_batch_env
+
+        num_worlds = int(request["num_worlds"])
+        max_worlds = int(self.limits["max_worlds"])
+        if not 1 <= num_worlds <= max_worlds:
+            raise ValueError(f"num_worlds must be between 1 and {max_worlds}")
+        object_count = request.get("object_count")
+        if object_count is None and hasattr(env, "design_counts"):
+            object_count = env.design_counts[0]
+        horizon = request.get("horizon")
+        seed = request.get("seed")
+        self.close()
+        with _OPEN_BATCHES_LOCK:
+            if _OPEN_BATCHES[0] >= int(self.limits["max_open_batches"]):
+                raise RuntimeError(
+                    f"{_OPEN_BATCHES[0]} batch environments are open, the maximum; "
+                    "close one (batch.close()) before you make another"
+                )
+            _OPEN_BATCHES[0] += 1
+        try:
+            with _ENV_LIFECYCLE_LOCK, _GPU_LOCK:
+                self.batch = make_batch_env(
+                    env,
+                    num_worlds,
+                    object_count=None if object_count is None else int(object_count),
+                    seed=None if seed is None else int(seed),
+                    horizon=None if horizon is None else int(horizon),
+                    physics_timestep=self.limits.get("physics_timestep"),
+                    device=self.limits.get("device"),
+                )
+        except BaseException:
+            with _OPEN_BATCHES_LOCK:
+                _OPEN_BATCHES[0] -= 1
+            raise
+        object_centric = hasattr(env, "design_counts")
+        return {
+            "num_worlds": num_worlds,
+            "obs_dim": int(self.batch.obs_dim),
+            "action_dim": int(self.batch.action_dim),
+            "horizon": int(self.batch.horizon),
+            "object_count": object_count,
+            "layout": batch_state_layout(self.batch) if object_centric else None,
+        }
+
+    def _require(self) -> Any:
+        if self.batch is None:
+            raise RuntimeError("No batch environment; call batch_make first")
+        return self.batch
+
+    def reset(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Reset all worlds, or the worlds of a mask."""
+        batch = self._require()
+        mask = request.get("mask")
+        with _GPU_LOCK:
+            if mask is None:
+                obs = batch.reset()
+            else:
+                mask_arr = decode_b64_array(mask).astype(bool)
+                if mask_arr.shape != (batch.num_worlds,):
+                    raise ValueError(f"mask must have shape ({batch.num_worlds},)")
+                obs = batch.reset(mask=mask_arr)
+            obs_np = obs.numpy()
+        return {"obs": encode_b64_array(obs_np)}
+
+    def step(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Step all worlds with one action row per world."""
+        batch = self._require()
+        action = decode_b64_array(request["action"]).astype(np.float32)
+        expected = (batch.num_worlds, batch.action_dim)
+        if action.shape != expected:
+            raise ValueError(f"action must have shape {expected}, got {action.shape}")
+        if not np.all(np.isfinite(action)):
+            raise ValueError("action has NaN or infinite values")
+        with _GPU_LOCK:
+            obs, reward, terminated, truncated, _ = batch.step(action)
+            result = {
+                "obs": encode_b64_array(obs.numpy()),
+                "reward": encode_b64_array(reward.numpy()),
+                "terminated": encode_b64_array(terminated.numpy()),
+                "truncated": encode_b64_array(truncated.numpy()),
+            }
+        return result
+
+    def default_action(self) -> dict[str, Any]:
+        """The actions that hold the robot still in all worlds."""
+        batch = self._require()
+        with _GPU_LOCK:
+            action = batch.default_action().numpy()
+        return {"action": encode_b64_array(action)}
+
+    def close(self) -> None:
+        """Free the batch and its GPU memory."""
+        if self.batch is None:
+            return
+        batch, self.batch = self.batch, None
+        try:
+            with _ENV_LIFECYCLE_LOCK, _GPU_LOCK:
+                try:
+                    batch.close()
+                except Exception:  # pylint: disable=broad-exception-caught
+                    logger.warning("batch.close() failed", exc_info=True)
+                del batch
+                gc.collect()
+        finally:
+            with _OPEN_BATCHES_LOCK:
+                _OPEN_BATCHES[0] -= 1
+
+
+def _dispatch_batch(
+    env: Any, request: dict[str, Any], session: _BatchSession | None
+) -> dict[str, Any]:
+    """Execute one batch command of the connection."""
+    if session is None:
+        raise ValueError(
+            "GPU batch environments are not enabled in this run; use make_env()"
+        )
+    cmd = request["cmd"]
+    if cmd == "batch_make":
+        payload = session.make(env, request)
+        log_event(
+            "batch_make",
+            num_worlds=payload["num_worlds"],
+            object_count=payload["object_count"],
+            seed=request.get("seed"),
+        )
+        return payload
+    if cmd == "batch_reset":
+        return session.reset(request)
+    if cmd == "batch_step":
+        return session.step(request)
+    if cmd == "batch_default_action":
+        return session.default_action()
+    if cmd == "batch_close":
+        session.close()
+        return {"ok": True}
+    raise ValueError(f"Unknown command: {cmd!r}")
 
 
 class _HandleRegistry:
@@ -288,12 +448,14 @@ class _EnvServer(socketserver.ThreadingTCPServer):
         sandbox_dir: Path,
         *,
         strict: bool = False,
+        batch_limits: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(("0.0.0.0", 0), _EnvRequestHandler)
         self.env_config = env_config
         self.token = token
         self.sandbox_dir = sandbox_dir
         self.strict = strict
+        self.batch_limits = batch_limits
 
 
 class _EnvRequestHandler(socketserver.StreamRequestHandler):
@@ -311,6 +473,11 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
         # Per-connection handle table backing the remote-object proxy (used only
         # by the devectorize/vectorize/getattr/call commands).
         registry = _HandleRegistry()
+        batch = (
+            _BatchSession(self.server.batch_limits)
+            if self.server.batch_limits is not None
+            else None
+        )
         # Blackbox telemetry is recorded at the dispatch boundary (only agent
         # reset/step/set_state), so this init reset and the render/collision
         # save-restore bookkeeping never enter the stream. Host-side sink.
@@ -340,6 +507,7 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
                         self.server.sandbox_dir,
                         registry,
                         strict=self.server.strict,
+                        batch=batch,
                     )
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     logger.error(
@@ -353,6 +521,8 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
             # Drop everything holding the env before collecting, so the collection
             # below actually finalizes it here. See _ENV_LIFECYCLE_LOCK.
             registry.clear()
+            if batch is not None:
+                batch.close()
             with _ENV_LIFECYCLE_LOCK:
                 try:
                     env.close()
@@ -408,9 +578,16 @@ def _dispatch(
     registry: _HandleRegistry,
     *,
     strict: bool = False,
+    batch: _BatchSession | None = None,
 ) -> dict[str, Any]:
-    """Execute one decoded request against the env and encode the reply."""
+    """Execute one decoded request against the env and encode the reply.
+
+    The batch commands are available in strict mode too: like reset and step,
+    they give only observations, rewards, and episode flags.
+    """
     cmd = request["cmd"]
+    if isinstance(cmd, str) and cmd.startswith("batch_"):
+        return _dispatch_batch(env, request, batch)
     if cmd == "reset":
         obs, info = env.reset(seed=request.get("seed"), options=request.get("options"))
         return {"obs": encode(obs), "info": encode(info)}
@@ -541,9 +718,19 @@ def main() -> None:
         required=True,
         help="Sandbox dir where render PNGs and approach.py live",
     )
+    parser.add_argument(
+        "--batch-config",
+        default=None,
+        help="JSON file with the limits of the GPU batch environments (enables them)",
+    )
     args = parser.parse_args()
 
     env_config = json.loads(Path(args.env_config).read_text(encoding="utf-8"))
+    batch_limits = (
+        json.loads(Path(args.batch_config).read_text(encoding="utf-8"))
+        if args.batch_config
+        else None
+    )
 
     # Fail fast on a bad config or unserializable spaces before serving.
     env = instantiate(OmegaConf.create(env_config))
@@ -552,7 +739,11 @@ def main() -> None:
     env.close()
 
     server = _EnvServer(
-        env_config, args.token, Path(args.sandbox_dir), strict=args.strict
+        env_config,
+        args.token,
+        Path(args.sandbox_dir),
+        strict=args.strict,
+        batch_limits=batch_limits,
     )
     port = server.server_address[1]
     Path(args.port_file).write_text(str(port), encoding="utf-8")

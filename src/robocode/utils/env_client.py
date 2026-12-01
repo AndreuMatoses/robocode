@@ -17,6 +17,10 @@ source code::
 Each call to ``make_env()`` creates a fresh, independent environment
 instance on the server, so parallel test scripts are safe.
 
+When ``env_spaces.json`` has a ``"batch"`` entry, ``make_batch_env(num_worlds)``
+also gives many worlds of the task, simulated together on the host GPU (see
+``BatchEnv``).
+
 The list above is the legacy blackbox interface. When ``env_spaces.json`` has
 ``"strict": true``, only reset, step, rendering, close, and generic space metadata
 are supported; the host server rejects every other helper command independently.
@@ -30,10 +34,12 @@ This module must stay importable with only the standard library and numpy.
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -699,15 +705,13 @@ class BlackboxEnv:
         self.close()
 
 
-def _load_generated_approach(
-    path: Path, action_space: Any, observation_space: Any, primitives: dict[str, Any]
-) -> Any:
-    """Exec ``approach.py`` and instantiate its ``GeneratedApproach``.
+def _load_generated_class(path: Path) -> Any:
+    """Exec ``approach.py`` and return its ``GeneratedApproach`` class.
 
     Mirrors ``robocode.utils.episode.load_generated_approach``; duplicated here
     (like the codec above) because this module must stay importable with only
     the standard library and numpy, since it is copied standalone into the
-    sandbox. Used only by ``render_policy`` for visual debugging.
+    sandbox. Used only by ``render_policy`` and ``BatchEnv.evaluate_approach``.
     """
     sandbox_dir = str(path.resolve().parent)
     added = sandbox_dir not in sys.path
@@ -721,9 +725,283 @@ def _load_generated_approach(
     finally:
         if added:
             sys.path.remove(sandbox_dir)
-    return namespace["GeneratedApproach"](
+    return namespace["GeneratedApproach"]
+
+
+def _load_generated_approach(
+    path: Path, action_space: Any, observation_space: Any, primitives: dict[str, Any]
+) -> Any:
+    """Exec ``approach.py`` and instantiate its ``GeneratedApproach``."""
+    return _load_generated_class(path)(
         action_space, observation_space, primitives=primitives
     )
+
+
+# ---------------------------------------------------------------------------
+# GPU batch environments
+# ---------------------------------------------------------------------------
+
+_B64_TAG = "__b64nd__"
+
+
+def _b64_encode(array: Any) -> dict[str, Any]:
+    """Encode a numeric array as base64 bytes (mirrors env_server.encode_b64_array)."""
+    arr = np.ascontiguousarray(np.asarray(array))
+    return {
+        _B64_TAG: base64.b64encode(arr.tobytes()).decode("ascii"),
+        "dtype": str(arr.dtype),
+        "shape": list(arr.shape),
+    }
+
+
+def _b64_decode(obj: dict[str, Any]) -> np.ndarray:
+    """Decode an array from the base64 format of the batch commands."""
+    data = base64.b64decode(obj[_B64_TAG])
+    arr = np.frombuffer(data, dtype=np.dtype(obj["dtype"]))
+    return arr.reshape(tuple(obj["shape"])).copy()
+
+
+class BatchEnv:
+    """Many worlds of one task, simulated together on the host GPU.
+
+    Make one with :func:`make_batch_env`. All arrays have one row per world:
+
+    * ``reset(mask=None)`` gives the observation array, with shape
+      ``(num_worlds, obs_dim)``.
+    * ``step(actions)`` takes an array with shape ``(num_worlds, action_dim)`` and
+      gives ``(obs, reward, terminated, truncated)``.
+    * ``states(obs)`` gives one state for each world, of the same type as the
+      observation of ``make_env()``.
+
+    Worlds do not reset by themselves: a world continues after its goal or its
+    horizon. ``reset()`` puts world ``i`` into start state ``i``, so a full reset
+    always gives the same start states. ``reset(mask)`` puts each world in the mask
+    into a random start state of the batch.
+    """
+
+    def __init__(self, env: BlackboxEnv, reply: dict[str, Any]) -> None:
+        self._env = env
+        self.num_worlds: int = int(reply["num_worlds"])
+        self.obs_dim: int = int(reply["obs_dim"])
+        self.action_dim: int = int(reply["action_dim"])
+        self.horizon: int = int(reply["horizon"])
+        self.object_count: int | None = reply["object_count"]
+        self.action_space = env.action_space
+        self.observation_space = env.observation_space
+        self._layout: list[tuple[_Object, np.ndarray]] | None = None
+        self._type_features: dict[_Type, list[str]] = {}
+        layout = reply.get("layout")
+        if layout is not None:
+            type_by_name, self._type_features = _build_local_types(layout["types"])
+            self._layout = [
+                (
+                    _Object(entry["name"], type_by_name[entry["type"]]),
+                    np.asarray(entry["features"], dtype=np.int64),
+                )
+                for entry in layout["objects"]
+            ]
+
+    def reset(self, mask: Any = None) -> np.ndarray:
+        """Reset all worlds (``mask=None``) or the worlds where *mask* is true."""
+        request: dict[str, Any] = {"cmd": "batch_reset", "mask": None}
+        if mask is not None:
+            request["mask"] = _b64_encode(np.asarray(mask, dtype=bool))
+        return _b64_decode(self._env._request(request)["obs"])
+
+    def step(
+        self, actions: Any
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Step all worlds; returns ``(obs, reward, terminated, truncated)``."""
+        actions = np.asarray(actions, dtype=np.float32)
+        reply = self._env._request(
+            {"cmd": "batch_step", "action": _b64_encode(actions)}
+        )
+        return (
+            _b64_decode(reply["obs"]),
+            _b64_decode(reply["reward"]),
+            _b64_decode(reply["terminated"]),
+            _b64_decode(reply["truncated"]),
+        )
+
+    def default_action(self) -> np.ndarray:
+        """The actions that hold the robot still, one row per world."""
+        return _b64_decode(
+            self._env._request({"cmd": "batch_default_action"})["action"]
+        )
+
+    def state(self, obs: np.ndarray, world: int) -> Any:
+        """The state of one world, as ``make_env()`` gives it."""
+        row = np.asarray(obs[world], dtype=np.float32)
+        if self._layout is None:
+            return row.copy()
+        data = {obj: row[columns].copy() for obj, columns in self._layout}
+        return _ObjectCentricState(
+            data, {t: list(f) for t, f in self._type_features.items()}
+        )
+
+    def states(self, obs: np.ndarray) -> list[Any]:
+        """The states of all worlds, as ``make_env()`` gives them."""
+        return [self.state(obs, world) for world in range(self.num_worlds)]
+
+    def evaluate_approach(
+        self,
+        approach_path: Any = None,
+        max_steps: int | None = None,
+        verbose: bool = False,
+    ) -> dict[str, Any]:
+        """Run ``approach.py`` in all worlds, one ``GeneratedApproach`` per world.
+
+        Each world is one episode from a full reset. The policy calls run here, one
+        world after the other at each step, as in the evaluation harness. Returns
+        the solve rate and, for each world, ``solved``, ``num_steps``,
+        ``policy_time_s`` (the time in ``reset``, ``get_action``, and ``update``),
+        and ``error`` (the exception text if the policy raised, else None).
+        """
+        path = (
+            Path(approach_path)
+            if approach_path is not None
+            else self._env._sandbox_root / "approach.py"
+        )
+        horizon = self.horizon if max_steps is None else int(max_steps)
+        cls = _load_generated_class(path)
+        primitives = self._env.make_primitives()
+        info = {} if self.object_count is None else {"object_count": self.object_count}
+        n = self.num_worlds
+        policies: list[Any] = [None] * n
+        policy_time = np.zeros(n)
+        num_steps = np.zeros(n, dtype=np.int64)
+        solved = np.zeros(n, dtype=bool)
+        done = np.zeros(n, dtype=bool)
+        errors: list[str | None] = [None] * n
+
+        def call(world: int, fn: Any, *args: Any) -> Any:
+            start = time.perf_counter()
+            try:
+                return fn(*args)
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                errors[world] = f"{type(exc).__name__}: {exc}"
+                done[world] = True
+                return None
+            finally:
+                policy_time[world] += time.perf_counter() - start
+
+        obs = self.reset()
+        states = self.states(obs)
+        for world in range(n):
+            policy = call(
+                world, cls, self.action_space, self.observation_space, primitives
+            )
+            policies[world] = policy
+            if policy is not None:
+                call(world, policy.reset, states[world], dict(info))
+        hold = self.default_action()
+        for t in range(horizon):
+            if done.all():
+                break
+            actions = hold.copy()
+            for world in np.flatnonzero(~done):
+                action = call(world, policies[world].get_action, states[world])
+                if action is not None:
+                    actions[world] = np.asarray(action, dtype=np.float32)
+            active = ~done
+            obs, reward, terminated, _ = self.step(actions)
+            states = self.states(obs)
+            for world in np.flatnonzero(active):
+                num_steps[world] += 1
+                goal = bool(terminated[world])
+                end = goal or num_steps[world] >= horizon
+                if hasattr(policies[world], "update"):
+                    call(
+                        world,
+                        policies[world].update,
+                        states[world],
+                        float(reward[world]),
+                        end,
+                        dict(info),
+                    )
+                if goal:
+                    solved[world] = True
+                if end:
+                    done[world] = True
+            if verbose and (t + 1) % 50 == 0:
+                print(
+                    f"step {t + 1}/{horizon}: {int(solved.sum())}/{n} solved, "
+                    f"{int((~done).sum())} running",
+                    flush=True,
+                )
+        return {
+            "solve_rate": float(solved.mean()),
+            "num_solved": int(solved.sum()),
+            "num_worlds": n,
+            "episodes": [
+                {
+                    "world": world,
+                    "solved": bool(solved[world]),
+                    "num_steps": int(num_steps[world]),
+                    "policy_time_s": round(float(policy_time[world]), 4),
+                    "error": errors[world],
+                }
+                for world in range(n)
+            ],
+        }
+
+    def close(self) -> None:
+        """Free the batch on the host GPU, and close the connection."""
+        try:
+            self._env._request({"cmd": "batch_close"})
+        finally:
+            self._env.close()
+
+    def __enter__(self) -> "BatchEnv":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+def make_batch_env(
+    num_worlds: int,
+    object_count: int | None = None,
+    seed: int | None = None,
+    horizon: int | None = None,
+    metadata_path: Any = None,
+) -> BatchEnv:
+    """Make a batch of *num_worlds* worlds of the task on the host GPU.
+
+    Args:
+        num_worlds: Number of worlds (see ``batch_limits()`` for the maximum).
+        object_count: The object count of all worlds, for a task with a variable
+            number of objects. Default: the smallest count of the task.
+        seed: Seed of the fixture poses and of the start states. All worlds of one
+            batch have the same fixture poses; use different seeds for more layouts.
+        horizon: Steps after which a world is truncated. Default: the evaluation
+            step limit of the count.
+    """
+    path = Path(metadata_path) if metadata_path is not None else _METADATA_PATH
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    if not meta.get("batch"):
+        raise RuntimeError("GPU batch environments are not enabled in this run")
+    env = BlackboxEnv(meta, sandbox_root=path.parent)
+    try:
+        reply = env._request(
+            {
+                "cmd": "batch_make",
+                "num_worlds": int(num_worlds),
+                "object_count": object_count,
+                "seed": seed,
+                "horizon": horizon,
+            }
+        )
+    except BaseException:
+        env.close()
+        raise
+    return BatchEnv(env, reply)
+
+
+def batch_limits(metadata_path: Any = None) -> dict[str, Any] | None:
+    """The limits of the GPU batch environments, or None if they are not enabled."""
+    path = Path(metadata_path) if metadata_path is not None else _METADATA_PATH
+    return json.loads(path.read_text(encoding="utf-8")).get("batch")
 
 
 def make_env(metadata_path: Any = None) -> BlackboxEnv:

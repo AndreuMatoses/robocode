@@ -16,6 +16,20 @@ connects to this server over TCP and speaks a JSON-lines protocol:
   host so the sandbox can use it without the env source)
 * ``{"cmd": "close"}`` -> closes the connection
 
+When the run enables GPU batch environments (``batch_config``), these commands
+are also available, in strict mode too. Arrays use the base64 format of
+:func:`encode_b64_array`. One connection holds at most one batch:
+
+* ``{"cmd": "batch_make", "num_worlds": ..., "object_count": ..., "seed": ...,
+  "horizon": ...}`` -> ``{"num_worlds", "obs_dim", "action_dim", "horizon",
+  "object_count", "layout"}`` (``layout`` gives the column of each object feature
+  for a variable-count env, else ``null``)
+* ``{"cmd": "batch_reset", "mask": ...}`` -> ``{"obs": ...}``
+* ``{"cmd": "batch_step", "action": ...}`` -> ``{"obs", "reward", "terminated",
+  "truncated"}``
+* ``{"cmd": "batch_default_action"}`` -> ``{"action": ...}``
+* ``{"cmd": "batch_close"}`` -> ``{"ok": true}``
+
 Every request must carry the per-run ``token`` so that other hosts on the
 network cannot drive the environment. Each client connection gets its own
 fresh environment instance, so the agent can run parallel test scripts.
@@ -41,6 +55,7 @@ folding it in here would create an import cycle.
 from __future__ import annotations
 
 import _thread
+import base64
 import json
 import logging
 import os
@@ -168,6 +183,41 @@ def decode(obj: Any) -> Any:
     return obj
 
 
+# Binary arrays of the batch commands. A batch observation has one row per world
+# (for example 256 x 275 floats), which is slow as a JSON list, so the batch
+# commands send the raw bytes in base64. The decoder accepts only plain numeric
+# dtypes and reads the bytes with np.frombuffer, never with pickle.
+B64_ARRAY_TAG = "__b64nd__"
+_B64_DTYPES = frozenset({"float32", "float64", "bool", "int32", "int64"})
+
+
+def encode_b64_array(array: Any) -> dict[str, Any]:
+    """Encode a numeric array as base64 bytes plus its dtype and shape."""
+    arr = np.ascontiguousarray(np.asarray(array))
+    if str(arr.dtype) not in _B64_DTYPES:
+        raise TypeError(f"Cannot send an array of dtype {arr.dtype}")
+    return {
+        B64_ARRAY_TAG: base64.b64encode(arr.tobytes()).decode("ascii"),
+        "dtype": str(arr.dtype),
+        "shape": list(arr.shape),
+    }
+
+
+def decode_b64_array(obj: Any) -> np.ndarray:
+    """Decode an array from ``encode_b64_array`` (or a plain JSON list)."""
+    if isinstance(obj, dict) and B64_ARRAY_TAG in obj:
+        dtype = str(obj["dtype"])
+        if dtype not in _B64_DTYPES:
+            raise ValueError(f"Refusing an array of dtype {dtype!r}")
+        shape = tuple(int(n) for n in obj["shape"])
+        data = base64.b64decode(obj[B64_ARRAY_TAG], validate=True)
+        arr = np.frombuffer(data, dtype=np.dtype(dtype))
+        if arr.size != int(np.prod(shape, dtype=np.int64)):
+            raise ValueError("The array bytes do not match its shape")
+        return arr.reshape(shape).copy()
+    return np.asarray(decode(obj))
+
+
 def decode_registered_codec(obj: dict[str, Any]) -> tuple[bool, Any]:
     """Decode a registered-codec leaf (e.g. an ObjectCentricState payload).
 
@@ -230,8 +280,12 @@ def write_env_spaces(
     max_steps: int | None,
     primitives_manifest: list[dict[str, Any]] | None = None,
     strict: bool = False,
+    batch: dict[str, Any] | None = None,
 ) -> None:
     """Write ``env_spaces.json``, the metadata the sandbox's env_client reads.
+
+    *batch* (the limits of the GPU batch environments, or None when the run does
+    not enable them) tells ``env_client.make_batch_env`` what the server permits.
 
     The host is ``host.docker.internal`` for Docker (mapped to the host
     gateway via ``--add-host``) and ``127.0.0.1`` for local and Apptainer. Local
@@ -253,10 +307,30 @@ def write_env_spaces(
         "max_steps": max_steps,
         "primitives": primitives_manifest or [],
         "strict": strict,
+        "batch": batch,
     }
     (sandbox_dir / "env_spaces.json").write_text(
         json.dumps(meta, indent=2), encoding="utf-8"
     )
+
+
+def batch_limits(batch_env_cfg: Any) -> dict[str, Any] | None:
+    """The batch settings that the env server and the agent's client need.
+
+    *batch_env_cfg* is the ``batch_env`` group of the run config (a mapping), or
+    None. Returns None when the agent does not get batch environments.
+    """
+    if batch_env_cfg is None or not batch_env_cfg.get("agent", False):
+        return None
+    physics_timestep = batch_env_cfg.get("physics_timestep")
+    return {
+        "max_worlds": int(batch_env_cfg.get("max_worlds", 1024)),
+        "max_open_batches": int(batch_env_cfg.get("max_open_batches", 2)),
+        "physics_timestep": (
+            None if physics_timestep is None else float(physics_timestep)
+        ),
+        "device": batch_env_cfg.get("device"),
+    }
 
 
 def _describe_exit(code: int | None) -> str:
@@ -283,6 +357,7 @@ def env_server_running(
     *,
     telemetry: bool = False,
     strict: bool = False,
+    batch_config: dict[str, Any] | None = None,
 ) -> Iterator[tuple[int, str]]:
     """Run the env server subprocess for the duration of a sandbox run.
 
@@ -290,10 +365,17 @@ def env_server_running(
     the run's output directory), starts the server, and yields
     ``(port, token)`` once the server is listening. The server stays up
     across rate-limit retries because this wraps the whole retry loop.
+    *batch_config* enables the GPU batch commands, with its limits (see
+    :func:`batch_limits`).
     """
     parent = sandbox_dir.resolve().parent
     config_path = parent / "env_server_config.json"
     config_path.write_text(env_cfg_json, encoding="utf-8")
+    batch_args: list[str] = []
+    if batch_config is not None:
+        batch_path = parent / "env_server_batch_config.json"
+        batch_path.write_text(json.dumps(batch_config), encoding="utf-8")
+        batch_args = ["--batch-config", str(batch_path)]
     port_file = parent / "env_server_port"
     port_file.unlink(missing_ok=True)
     log_path = parent / "env_server.log"
@@ -328,6 +410,7 @@ def env_server_running(
                 "--sandbox-dir",
                 str(sandbox_dir.resolve()),
                 *(["--strict"] if strict else []),
+                *batch_args,
             ],
             stdout=log_file,
             stderr=subprocess.STDOUT,
