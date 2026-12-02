@@ -19,6 +19,9 @@ Renderers:
 * ``classic``: the ghost frames of ``replay.ghost_frames`` (OpenGL), with the same
   annotations.
 
+``--layout grid`` draws each trace in its own tile instead, in its natural colours,
+with a header in its colour (label and outcome) and a title band above the tiles.
+
 ``--scene lab`` (default) uses the textured MimicLabs room.
 """
 
@@ -44,6 +47,7 @@ from experiments.strategy_traces.replay import (
     ghost_frames,
     load_qpos,
     open_trace_env,
+    replay_frames,
     set_qpos,
     write_video,
 )
@@ -200,18 +204,10 @@ def _robot_bodies(model: Any, emap: Any) -> set[str]:
     }
 
 
-def filament_frames(
-    directories: list[Path],
-    colours: list[str],
-    width: int,
-    height: int,
-    scene: str | None,
-    alpha: float,
-) -> Iterator[NDArray[np.uint8]]:
-    """Ghost frames of the traces, rendered with Filament (see the module doc)."""
+def _capture_scene(directory: Path, scene: str | None) -> tuple[Any, Any, Any, str]:
+    """Rebuild the scene of a trace; return (env, entity map, meta, scene XML)."""
     # pylint: disable=import-outside-toplevel
     from kinder.envs.dynamic3d import mujoco_utils
-    from kinder.envs.dynamic3d.sprout_render import SproutFilamentRenderer
 
     captured: dict[str, str] = {}
     original = mujoco_utils.MujocoEnv._create_sim  # pylint: disable=protected-access
@@ -225,51 +221,170 @@ def filament_frames(
     # pylint: disable=protected-access
     mujoco_utils.MujocoEnv._create_sim = capture  # type: ignore[method-assign]
     try:
-        env, emap, meta = open_trace_env(directories[0], scene)
+        env, emap, meta = open_trace_env(directory, scene)
     finally:
         mujoco_utils.MujocoEnv._create_sim = original  # type: ignore[method-assign]
     # pylint: enable=protected-access
+    return env, emap, meta, captured.get("xml", "")
+
+
+def render_traces(
+    directories: list[Path],
+    renderer: str,
+    tints: list[str] | None,
+    width: int,
+    height: int,
+    scene: str | None,
+    tmp: Path,
+) -> list[Path]:
+    """Render each trace alone into a video in *tmp*; return the video paths.
+
+    All videos have the length of the longest trace: a trace that ended holds its
+    last pose. With *tints*, the robot of trace i has the colour ``tints[i]``
+    (Filament only).
+    """
+    # pylint: disable-next=import-outside-toplevel
+    from kinder.envs.dynamic3d.sprout_render import SproutFilamentRenderer
+
+    env, emap, meta, xml = _capture_scene(directories[0], scene)
     trajectories = [load_qpos(d) for d in directories]
     length = max(len(t) for t in trajectories)
-    with tempfile.TemporaryDirectory() as tmp:
-        parts = []
-        try:
-            renv = robot_env(env)
-            data = renv.sim.data.mj_data
-            bodies = _robot_bodies(renv.sim.model.mj_model, emap)
-            camera = meta["camera"] if isinstance(meta["camera"], str) else None
-            for i, trajectory in enumerate(trajectories):
-                set_qpos(renv, trajectory[0])
-                base = data.qpos[:2]
-                renderer = SproutFilamentRenderer(
-                    _tinted_xml(captured["xml"], bodies, colours[i]),
-                    light_target=(float(base[0]), float(base[1]), 0.0),
-                )
-                part = Path(tmp) / f"trace{i}.mp4"
-                writer = imageio.get_writer(part, fps=10, codec="libx264", quality=9)
-                try:
+    parts = []
+    try:
+        renv = robot_env(env)
+        data = renv.sim.data.mj_data
+        bodies = _robot_bodies(renv.sim.model.mj_model, emap)
+        camera = meta["camera"]
+        for i, trajectory in enumerate(trajectories):
+            part = tmp / f"trace{i}.mp4"
+            writer = imageio.get_writer(part, fps=10, codec="libx264", quality=9)
+            try:
+                if renderer == "filament":
+                    set_qpos(renv, trajectory[0])
+                    base = data.qpos[:2]
+                    scene_xml = (
+                        _tinted_xml(xml, bodies, tints[i]) if tints is not None else xml
+                    )
+                    filament = SproutFilamentRenderer(
+                        scene_xml, light_target=(float(base[0]), float(base[1]), 0.0)
+                    )
+                    name = camera if isinstance(camera, str) else None
                     for step in range(length):
                         set_qpos(renv, trajectory[min(step, len(trajectory) - 1)])
-                        writer.append_data(renderer.render(data, camera, width, height))
-                finally:
-                    writer.close()
-                renderer.close()
-                parts.append(part)
-        finally:
-            env.close()
-        readers = [imageio.get_reader(p) for p in parts]
-        try:
-            for frames in zip(*readers):
-                stack = np.stack(frames).astype(np.float32)
-                median = np.median(stack, axis=0)
-                out = median.copy()
-                for image in stack:
-                    differs = np.abs(image - median).mean(axis=-1, keepdims=True) > 12
-                    out = np.where(differs, (1 - alpha) * out + alpha * image, out)
-                yield np.clip(out, 0, 255).astype(np.uint8)
-        finally:
-            for reader in readers:
-                reader.close()
+                        writer.append_data(filament.render(data, name, width, height))
+                    filament.close()
+                else:
+                    held = [
+                        trajectory[min(s, len(trajectory) - 1)] for s in range(length)
+                    ]
+                    for frame in replay_frames(env, held, width, height, camera):
+                        writer.append_data(frame)
+            finally:
+                writer.close()
+            parts.append(part)
+    finally:
+        env.close()
+    return parts
+
+
+def ghost_blend(parts: list[Path], alpha: float) -> Iterator[NDArray[np.uint8]]:
+    """Blend, over the per-pixel median, the pixels where a trace differs from it."""
+    readers = [imageio.get_reader(p) for p in parts]
+    try:
+        for frames in zip(*readers):
+            stack = np.stack(frames).astype(np.float32)
+            median = np.median(stack, axis=0)
+            out = median.copy()
+            for image in stack:
+                differs = np.abs(image - median).mean(axis=-1, keepdims=True) > 12
+                out = np.where(differs, (1 - alpha) * out + alpha * image, out)
+            yield np.clip(out, 0, 255).astype(np.uint8)
+    finally:
+        for reader in readers:
+            reader.close()
+
+
+class GridAnnotator:
+    """Composes the tiles into a grid: a coloured header per tile, a title band."""
+
+    def __init__(
+        self,
+        title: str,
+        labels: list[str],
+        colours: list[str],
+        metas: list[dict[str, Any]],
+        tile_width: int,
+    ) -> None:
+        self.status = Annotator("", labels, colours, metas, tile_width)
+        self.title = title
+        self.labels = labels
+        self.colours = [_rgb(c) for c in colours]
+        count = len(labels)
+        self.cols = count if count <= 3 else (2 if count == 4 else 3)
+        self.rows = -(-count // self.cols)
+        scale = tile_width / 640
+        self.size = max(12, int(18 * scale))
+        self.band = self.size + max(10, int(14 * scale))
+        self.font = _font(_FONT, self.size)
+        self.font_bold = _font(_FONT_BOLD, self.size)
+        self.font_title = _font(_FONT_BOLD, max(14, int(24 * scale)))
+        self.title_band = max(30, int(40 * scale))
+
+    def __call__(self, tiles: list[NDArray[np.uint8]], step: int) -> NDArray[np.uint8]:
+        height, width = tiles[0].shape[:2]
+        tile_h = height + self.band
+        canvas = Image.new(
+            "RGB",
+            (width * self.cols, self.title_band + tile_h * self.rows),
+            (20, 20, 20),
+        )
+        draw = ImageDraw.Draw(canvas)
+        pad = self.band // 4
+        draw.text((pad * 2, pad), self.title, font=self.font_title, fill="white")
+        counter = f"step {step} / {self.status.total}"
+        box = draw.textbbox((0, 0), counter, font=self.font)
+        draw.text(
+            (canvas.width - box[2] - pad * 2, pad + 4),
+            counter,
+            font=self.font,
+            fill="white",
+        )
+        for i, tile in enumerate(tiles):
+            x = (i % self.cols) * width
+            y = self.title_band + (i // self.cols) * tile_h
+            draw.rectangle(
+                (x, y, x + width - 1, y + self.band - 1), fill=self.colours[i]
+            )
+            draw.text(
+                (x + pad * 2, y + pad),
+                self.labels[i],
+                font=self.font_bold,
+                fill="white",
+            )
+            status = self.status._status(i, step)  # pylint: disable=protected-access
+            box = draw.textbbox((0, 0), status, font=self.font)
+            draw.text(
+                (x + width - box[2] - pad * 2, y + pad),
+                status,
+                font=self.font,
+                fill="white",
+            )
+            canvas.paste(Image.fromarray(tile), (x, y + self.band))
+        return np.asarray(canvas)
+
+
+def grid_frames(
+    parts: list[Path], annotate: GridAnnotator, stride: int
+) -> Iterator[NDArray[np.uint8]]:
+    """The annotated grid of the trace videos, keeping every *stride*-th step."""
+    readers = [imageio.get_reader(p) for p in parts]
+    try:
+        for step, tiles in enumerate(zip(*readers)):
+            if step % stride == 0:
+                yield annotate(list(tiles), step)
+    finally:
+        for reader in readers:
+            reader.close()
 
 
 # ------------------------------------------------------------------------ main
@@ -291,12 +406,15 @@ def main() -> None:
     parser.add_argument("--labels", nargs="*", default=[], help="one per trace")
     parser.add_argument("--colours", nargs="*", default=[], help="hex, one per trace")
     parser.add_argument("--title", default="")
+    parser.add_argument("--layout", choices=["ghost", "grid"], default="ghost")
     parser.add_argument("--renderer", choices=["filament", "classic"], default=None)
     parser.add_argument("--scene", choices=["plain", "lab"], default="lab")
     parser.add_argument("--alpha", type=float, default=0.6, help="Filament ghost blend")
     parser.add_argument("--speed", type=int, default=2, help="keep every n-th step")
-    parser.add_argument("--width", type=int, default=960)
-    parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--width", type=int, default=960, help="ghost video width")
+    parser.add_argument("--height", type=int, default=720, help="ghost video height")
+    parser.add_argument("--tile-width", type=int, default=640, help="grid tile width")
+    parser.add_argument("--tile-height", type=int, default=480, help="grid tile height")
     args = parser.parse_args()
 
     # pylint: disable-next=import-outside-toplevel
@@ -311,27 +429,48 @@ def main() -> None:
     if len(colours) != len(args.traces) or len(labels) != len(args.traces):
         raise SystemExit("Give one colour and one label for each trace")
     scene = None if args.scene == "plain" else args.scene
-    if renderer == "filament":
-        frames: Iterable[NDArray[np.uint8]] = filament_frames(
-            args.traces, colours, args.width, args.height, scene, args.alpha
-        )
-    else:
-        env, emap, meta = open_trace_env(args.traces[0], scene)
-        frames = ghost_frames(
-            env,
-            emap,
-            [load_qpos(d) for d in args.traces],
-            [_unit_rgb(colour) for colour in colours],
-            args.width,
-            args.height,
-            meta["camera"],
-            robot_only=False,
-            equal=True,
-        )
-    annotate = Annotator(args.title, labels, colours, metas, args.width)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    write_video(_annotated(frames, annotate, args.speed), args.out, 10)
-    print(f"{renderer} ghost video -> {args.out}")
+    with tempfile.TemporaryDirectory() as tmp:
+        if args.layout == "grid":
+            parts = render_traces(
+                args.traces,
+                renderer,
+                None,
+                args.tile_width,
+                args.tile_height,
+                scene,
+                Path(tmp),
+            )
+            grid = GridAnnotator(args.title, labels, colours, metas, args.tile_width)
+            write_video(grid_frames(parts, grid, args.speed), args.out, 10)
+        else:
+            if renderer == "filament":
+                parts = render_traces(
+                    args.traces,
+                    renderer,
+                    colours,
+                    args.width,
+                    args.height,
+                    scene,
+                    Path(tmp),
+                )
+                frames: Iterable[NDArray[np.uint8]] = ghost_blend(parts, args.alpha)
+            else:
+                env, emap, meta = open_trace_env(args.traces[0], scene)
+                frames = ghost_frames(
+                    env,
+                    emap,
+                    [load_qpos(d) for d in args.traces],
+                    [_unit_rgb(colour) for colour in colours],
+                    args.width,
+                    args.height,
+                    meta["camera"],
+                    robot_only=False,
+                    equal=True,
+                )
+            annotate = Annotator(args.title, labels, colours, metas, args.width)
+            write_video(_annotated(frames, annotate, args.speed), args.out, 10)
+    print(f"{renderer} {args.layout} video -> {args.out}")
 
 
 if __name__ == "__main__":

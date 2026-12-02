@@ -107,3 +107,7 @@ uv run python -m experiments.strategy_traces.ghost_annotated <trace> <trace> <tr
 
 `--renderer classic` uses the OpenGL ghost frames of `replay.py` instead, with the
 same annotations.
+
+`--layout grid` puts each trace in its own tile instead (natural colours, a header in
+the trace's colour with its label and outcome, and a title band); `--tile-width` and
+`--tile-height` set the tile size.
