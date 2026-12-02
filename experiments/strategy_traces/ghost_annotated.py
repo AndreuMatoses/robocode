@@ -49,7 +49,6 @@ from experiments.strategy_traces.replay import (
     open_trace_env,
     replay_frames,
     set_qpos,
-    write_video,
 )
 
 # MuJoCo 4's Filament module imports collections.abc.Buffer, new in Python 3.12, and
@@ -57,6 +56,34 @@ from experiments.strategy_traces.replay import (
 if not hasattr(collections.abc, "Buffer"):
     typing_extensions.Buffer.register(np.ndarray)
     collections.abc.Buffer = typing_extensions.Buffer  # type: ignore[attr-defined]
+
+# H.264 constant rate factor of the written videos: 26 keeps them small (a 3-tile
+# grid of 800 steps is about 1 MiB) with no visible loss for these mostly static
+# scenes. Lower is better quality; 10 is nearly lossless.
+DEFAULT_CRF = 26
+
+
+def write_compressed(
+    frames: Iterable[NDArray[np.uint8]], path: Path, fps: int, crf: int
+) -> None:
+    """Write *frames* as an H.264 MP4 with the given constant rate factor."""
+    part = path.with_name(path.name + ".part.mp4")
+    writer = imageio.get_writer(
+        part,
+        fps=fps,
+        codec="libx264",
+        quality=None,
+        pixelformat="yuv420p",
+        macro_block_size=2,
+        ffmpeg_params=["-crf", str(crf), "-preset", "slow"],
+    )
+    try:
+        for frame in frames:
+            writer.append_data(frame)
+    finally:
+        writer.close()
+    part.replace(path)
+
 
 PALETTE = ["#e6550d", "#3182bd", "#31a354", "#756bb1", "#d6616b", "#636363"]
 _FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -411,6 +438,9 @@ def main() -> None:
     parser.add_argument("--scene", choices=["plain", "lab"], default="lab")
     parser.add_argument("--alpha", type=float, default=0.6, help="Filament ghost blend")
     parser.add_argument("--speed", type=int, default=2, help="keep every n-th step")
+    parser.add_argument(
+        "--crf", type=int, default=DEFAULT_CRF, help="H.264 quality (lower = better)"
+    )
     parser.add_argument("--width", type=int, default=960, help="ghost video width")
     parser.add_argument("--height", type=int, default=720, help="ghost video height")
     parser.add_argument("--tile-width", type=int, default=640, help="grid tile width")
@@ -442,7 +472,9 @@ def main() -> None:
                 Path(tmp),
             )
             grid = GridAnnotator(args.title, labels, colours, metas, args.tile_width)
-            write_video(grid_frames(parts, grid, args.speed), args.out, 10)
+            write_compressed(
+                grid_frames(parts, grid, args.speed), args.out, 10, args.crf
+            )
         else:
             if renderer == "filament":
                 parts = render_traces(
@@ -469,7 +501,9 @@ def main() -> None:
                     equal=True,
                 )
             annotate = Annotator(args.title, labels, colours, metas, args.width)
-            write_video(_annotated(frames, annotate, args.speed), args.out, 10)
+            write_compressed(
+                _annotated(frames, annotate, args.speed), args.out, 10, args.crf
+            )
     print(f"{renderer} {args.layout} video -> {args.out}")
 
 

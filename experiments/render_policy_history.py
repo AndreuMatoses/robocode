@@ -157,10 +157,19 @@ def _grid_video(
     tiles: list[tuple[str, list[NDArray[np.uint8]], dict[str, Any]]],
     out: Path,
     fps: int,
+    crf: int = 26,
 ) -> None:
     """Write the tiles side by side; a short tile holds its last frame."""
     length = max(len(frames) for _, frames, _ in tiles)
-    writer = imageio.get_writer(out, fps=fps, codec="libx264", quality=7)
+    writer = imageio.get_writer(
+        out,
+        fps=fps,
+        codec="libx264",
+        quality=None,
+        pixelformat="yuv420p",
+        macro_block_size=2,
+        ffmpeg_params=["-crf", str(crf), "-preset", "slow"],
+    )
     try:
         for i in range(length):
             row = []
@@ -193,6 +202,9 @@ def main() -> None:
     parser.add_argument("--frame-every", type=int, default=4)
     parser.add_argument("--scale", type=int, default=2, help="keep every n-th pixel")
     parser.add_argument("--fps", type=int, default=20)
+    parser.add_argument(
+        "--crf", type=int, default=26, help="H.264 quality (lower = better)"
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -244,7 +256,7 @@ def main() -> None:
                 )
                 tiles.append((name, frames, result))
         video = out_dir / f"v{version:03d}_{commit[:8]}.mp4"
-        _grid_video(tiles, video, args.fps)
+        _grid_video(tiles, video, args.fps, args.crf)
         entry = {
             "version": version,
             "commit": commit,
