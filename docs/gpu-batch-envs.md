@@ -104,3 +104,31 @@ give only observations, rewards, and episode flags. Arrays travel as base64 byte
 with a dtype and a shape; the host accepts only numeric dtypes and never unpickles.
 One lock serializes all GPU work of the server, because Warp records a CUDA graph
 when it builds a batch.
+
+## Run-to-run variation on the GPU
+
+MuJoCo Warp is not bitwise deterministic from run to run. Two GPU evaluations of
+the same frozen program on the same batch seed can differ in step counts, and
+sometimes in the solved flag. In the ScoopPour3D runs, all five 10-cube replays of
+the determinism check changed their step count (by up to about 200 steps), while
+the policy itself uses no clock and a fixed random seed. Thus in GPU mode the
+determinism check measures mainly the physics, and a solve rate can change by a
+few points between two evaluations.
+
+## Continuing an agent session
+
+`approach.continue_from=<run dir>` continues the agent conversation of an earlier
+run with a new budget (`approach.max_budget_usd`). The new run copies the earlier
+sandbox, with its git history and its stored session, and starts the agent with
+`--continue`. The earlier run does not change. The first message gives no
+evaluation result.
+
+`approach.continue_note="..."` or `approach.continue_note_file=<file>` adds
+guidance to that first message. Keep notes to requirements and measurements: a
+note must not suggest a solution, because that changes what the experiment
+measures. Reusable notes are in `experiments/continue_notes/`.
+
+`results.json` records the earlier run under `continued_from` (its folder, its
+`agent_cost_usd`, and the note). The `agent_cost_usd` that the CLI reports for a
+continued session is the running total of the whole conversation, so the cost of
+one continuation is the difference to the earlier run.

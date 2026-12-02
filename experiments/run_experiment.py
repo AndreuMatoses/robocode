@@ -485,6 +485,11 @@ def _main(cfg: DictConfig) -> float:
     agent_cost = getattr(approach, "total_cost_usd", None)
     if agent_cost is not None:
         results["agent_cost_usd"] = agent_cost
+    continued_from = getattr(approach, "continued_from", None)
+    if continued_from is not None:
+        # agent_cost_usd is the cost of this continuation only; the earlier run's
+        # cost (and its own parent) is recorded here.
+        results["continued_from"] = continued_from
     num_generations = getattr(approach, "num_generations", None)
     if num_generations is not None:
         results["num_generations"] = num_generations

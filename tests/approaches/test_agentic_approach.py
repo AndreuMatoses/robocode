@@ -278,3 +278,137 @@ def test_load_dir_missing_file_raises(tmp_path):
     )
     with pytest.raises(FileNotFoundError):
         approach.train()
+
+
+_MIN_APPROACH = """\
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        self.action_space = action_space
+
+    def reset(self, state, info):
+        pass
+
+    def get_action(self, state):
+        return self.action_space.sample()
+"""
+
+
+def _make_previous_run(root, *, with_session=True):
+    """A finished run directory with a sandbox, a session, and results.json."""
+    run = root / "previous"
+    sandbox = run / "sandbox"
+    sessions = sandbox / ".agent_sessions" / "-sandbox"
+    sessions.mkdir(parents=True)
+    (sandbox / "approach.py").write_text(_MIN_APPROACH)
+    (sandbox / "NOTES.md").write_text("notes")
+    if with_session:
+        (sessions / "abc.jsonl").write_text("{}\n")
+    (run / "results.json").write_text(json.dumps({"agent_cost_usd": 12.5}))
+    return run
+
+
+def test_continue_from_copies_sandbox_and_resumes(tmp_path, monkeypatch):
+    """continue_from copies the earlier sandbox and continues its session."""
+    env = MazeEnv(5, 8, 5, 8)
+    previous = _make_previous_run(tmp_path)
+    approach = AgenticApproach(
+        action_space=env.action_space,
+        observation_space=env.observation_space,
+        seed=1,
+        primitives={},
+        backend=DEFAULT_BACKEND_CFG,
+        output_dir=str(tmp_path / "new"),
+        max_budget_usd=7.0,
+        continue_from=str(previous),
+    )
+    calls = {}
+
+    def fake_run_sandbox(**kwargs):
+        calls.update(kwargs)
+        return SandboxResult(
+            success=True,
+            output_file=kwargs["sandbox_dir"] / "approach.py",
+            error=None,
+            total_cost_usd=3.0,
+        )
+
+    monkeypatch.setattr(approach, "_run_sandbox", fake_run_sandbox)
+    approach.train()
+    new_sandbox = tmp_path / "new" / "sandbox"
+    assert calls["resume_previous_session"] is True
+    assert calls["max_budget_usd"] == 7.0
+    assert (new_sandbox / "NOTES.md").read_text() == "notes"
+    assert (new_sandbox / ".agent_sessions" / "-sandbox" / "abc.jsonl").exists()
+    assert "$7.00" in calls["prompt"]
+    # The held-out evaluation must not reach the agent.
+    for word in ("solve", "evaluation", "eval_seed", "score"):
+        assert word not in calls["prompt"].lower()
+    assert approach.continued_from is not None
+    assert approach.continued_from["agent_cost_usd"] == 12.5
+    assert approach.total_cost_usd == 3.0
+    assert (previous / "sandbox" / "NOTES.md").exists()  # unchanged
+
+
+def test_continue_from_needs_a_session(tmp_path):
+    """A run without a stored agent session cannot be continued."""
+    env = MazeEnv(5, 8, 5, 8)
+    previous = _make_previous_run(tmp_path, with_session=False)
+    approach = AgenticApproach(
+        action_space=env.action_space,
+        observation_space=env.observation_space,
+        seed=1,
+        primitives={},
+        backend=DEFAULT_BACKEND_CFG,
+        output_dir=str(tmp_path / "new"),
+        continue_from=str(previous),
+    )
+    with pytest.raises(FileNotFoundError, match="session"):
+        approach.train()
+
+
+def test_continue_note_file_is_added_and_recorded(tmp_path, monkeypatch):
+    """A note file is added to the first message and recorded for results.json."""
+    env = MazeEnv(5, 8, 5, 8)
+    previous = _make_previous_run(tmp_path)
+    note = tmp_path / "note.md"
+    note.write_text("Test the largest object counts.\n")
+    approach = AgenticApproach(
+        action_space=env.action_space,
+        observation_space=env.observation_space,
+        seed=1,
+        primitives={},
+        backend=DEFAULT_BACKEND_CFG,
+        output_dir=str(tmp_path / "new"),
+        continue_from=str(previous),
+        continue_note_file=str(note),
+    )
+    calls = {}
+
+    def fake_run_sandbox(**kwargs):
+        calls.update(kwargs)
+        return SandboxResult(
+            success=True,
+            output_file=kwargs["sandbox_dir"] / "approach.py",
+            error=None,
+        )
+
+    monkeypatch.setattr(approach, "_run_sandbox", fake_run_sandbox)
+    approach.train()
+    assert calls["prompt"].endswith("\n\nTest the largest object counts.")
+    assert approach.continued_from is not None
+    assert approach.continued_from["note"] == "Test the largest object counts."
+    assert approach.continued_from["note_file"] == str(note)
+
+
+def test_continue_note_needs_continue_from():
+    """A note without a run to continue is a configuration error."""
+    env = MazeEnv(5, 8, 5, 8)
+    with pytest.raises(ValueError, match="continue_from"):
+        AgenticApproach(
+            action_space=env.action_space,
+            observation_space=env.observation_space,
+            seed=1,
+            primitives={},
+            backend=DEFAULT_BACKEND_CFG,
+            continue_note="hint",
+        )

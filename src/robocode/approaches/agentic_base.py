@@ -272,8 +272,12 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         system_prompt: str,
         max_budget_usd: float,
         init_files: dict[str, Path],
+        resume_previous_session: bool = False,
     ) -> SandboxResult:
         """Build the sandbox config, run the agent, and return its result.
+
+        ``resume_previous_session`` continues the newest agent conversation stored
+        in ``sandbox_dir`` (``--continue``), as the rate-limit retry does.
 
         Shared by the generalized ``train()`` and the per-instance
         ``solve_instance()``: only the prompts, sandbox dir, and budget differ
@@ -379,6 +383,17 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                     )
                 if self._blackbox and apptainer_config is not None:
                     apptainer_config = replace(apptainer_config, env_server_port=port)
+                if resume_previous_session:
+                    if docker_config is not None:
+                        docker_config = replace(
+                            docker_config, resume_previous_session=True
+                        )
+                    if apptainer_config is not None:
+                        apptainer_config = replace(
+                            apptainer_config, resume_previous_session=True
+                        )
+                    if config is not None:
+                        config = replace(config, resume_previous_session=True)
                 result = run_with_rate_limit_retry(
                     docker_config,
                     config,
