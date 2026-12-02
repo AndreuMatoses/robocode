@@ -11,6 +11,7 @@ from matplotlib.axes import Axes
 from numpy.typing import NDArray
 
 from robocode.environments.kinder_geom2d_env import KinderGeom2DEnv
+from robocode.rendering.gripper_linkage import gripper_linkage_matches_command
 
 AxCallback = Callable[[Axes], Any]
 
@@ -69,6 +70,9 @@ def render_state(
 
     saved = env.get_state()
     env.set_state(state)
-    frame: NDArray[np.uint8] = env.render()
+    # set_state writes the gripper command but not the finger joints; show the
+    # fingers as commanded (TidyBot only), and restore them after the render.
+    with gripper_linkage_matches_command(env):
+        frame: NDArray[np.uint8] = env.render()
     env.set_state(saved)
     return frame
