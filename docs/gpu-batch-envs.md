@@ -47,7 +47,7 @@ All settings are in the `batch_env` group of `experiments/conf/config.yaml`:
 ```bash
 export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.config/claude-lab/token)"  # optional: another account
 python experiments/run_experiment.py \
-  approach=agentic approach/backend=claude_opus5 \
+  approach=agentic approach/backend=claude_opus55 \
   environment=scooppour3d_generalized primitive_level=none \
   approach.container_backend=docker \
   approach.blackbox=true approach.blackbox_strict=true \
