@@ -92,3 +92,18 @@ A run with several policies (`approach.num_policies` = K, see
 `docs/diverse-policies.md`) becomes K methods, `<method>-p1` ... `<method>-pK`, one
 for each `approach_<i>.py`. The traces then have the same layout as the traces of K
 independent runs. `commits.py` keys each version on its own policy file.
+
+## Annotated ghost videos
+
+`ghost_annotated.py` draws several traces of one scene as one ghost video, with a
+title, a step counter, and a legend with the label and the outcome of each trace.
+With MuJoCo 4 it uses the Filament renderer (soft shadows), and by default the
+textured lab room:
+
+```bash
+uv run python -m experiments.strategy_traces.ghost_annotated <trace> <trace> <trace> \
+    -o ghost.mp4 --labels "Policy 1" "Policy 2" "Policy 3" --title "One run, 3 policies"
+```
+
+`--renderer classic` uses the OpenGL ghost frames of `replay.py` instead, with the
+same annotations.
