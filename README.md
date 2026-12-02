@@ -302,6 +302,7 @@ Keep the parent run and `impl0_response.txt` as provenance. If an older run lack
 ## Further documentation
 
 - [Black-box access and protocol](docs/blackbox.md)
+- [GPU batch environments](docs/gpu-batch-envs.md): MuJoCo Warp batches for agent tests and evaluation
 - [Apptainer network isolation](docs/apptainer-network-isolation.md) and [red-teaming](docs/apptainer-red-teaming.md)
 - [Advanced operations](docs/advanced-operations.md): tracker, Drive viewer, history, and older saved submissions
 - [Preliminary experiments and alternative configurations](docs/preliminary-experiments.md)

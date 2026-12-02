@@ -35,6 +35,7 @@ from robocode.utils.backends import create_backend
 from robocode.utils.docker_sandbox import DockerSandboxConfig, container_python
 from robocode.utils.env_server import (
     ENV_CLIENT_SRC,
+    batch_limits,
     env_server_running,
     serialize_space,
     write_env_spaces,
@@ -83,6 +84,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         env_cfg: str | None = None,
         max_steps: int | None = None,
         eval_timeout: float = 30.0,
+        batch_env: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -145,7 +147,28 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 raise ValueError(
                     "blackbox_strict does not expose host-side model servers"
                 )
+        # GPU batch environments for the agent's test scripts (env server only).
+        self._batch_limits = batch_limits(batch_env)
+        self._batch_gpu_eval = bool(batch_env is not None and batch_env.get("eval"))
+        self._batch_example_count: int | None = None
+        if self._batch_limits is not None:
+            if not blackbox:
+                raise ValueError("batch_env.agent=true requires blackbox=true")
+            env = kwargs.get("env")
+            if env is not None:
+                # pylint: disable-next=import-outside-toplevel
+                from robocode.environments.batch_env import supports_batch
+
+                if not supports_batch(env):
+                    raise ValueError(
+                        f"batch_env.agent=true, but {type(env).__name__} has no GPU "
+                        "batch version"
+                    )
+                design_counts = getattr(env, "design_counts", None)
+                if design_counts:
+                    self._batch_example_count = int(design_counts[0])
         self._generated: Any = None
+        self._generated_path: Path | None = None
         self.total_cost_usd: float | None = None
         self.generation_metrics: GenerationMetrics | None = None
 
@@ -205,6 +228,18 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             per_instance_seed=per_instance_seed,
             object_centric=self._object_centric,
             blackbox_strict=self._blackbox_strict,
+            batch_spec=(
+                prompts.batch_env_spec(
+                    max_worlds=self._batch_limits["max_worlds"],
+                    max_open_batches=self._batch_limits["max_open_batches"],
+                    example_count=(
+                        self._batch_example_count if self._object_centric else None
+                    ),
+                    gpu_eval=self._batch_gpu_eval,
+                )
+                if self._batch_limits is not None
+                else ""
+            ),
         )
 
         system_prompt = prompts.build_system_prompt(
@@ -222,6 +257,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             blackbox_strict=self._blackbox_strict,
             per_instance_seed=per_instance_seed,
             per_instance_count=per_instance_count,
+            batch_env=self._batch_limits is not None,
         )
         init_files: dict[str, Path] = {}
         if self._blackbox:
@@ -236,8 +272,12 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         system_prompt: str,
         max_budget_usd: float,
         init_files: dict[str, Path],
+        resume_previous_session: bool = False,
     ) -> SandboxResult:
         """Build the sandbox config, run the agent, and return its result.
+
+        ``resume_previous_session`` continues the newest agent conversation stored
+        in ``sandbox_dir`` (``--continue``), as the rate-limit retry does.
 
         Shared by the generalized ``train()`` and the per-instance
         ``solve_instance()``: only the prompts, sandbox dir, and budget differ
@@ -324,6 +364,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                             sandbox_dir,
                             telemetry=self._telemetry,
                             strict=self._blackbox_strict,
+                            batch_config=self._batch_limits,
                         )
                     )
                     write_env_spaces(
@@ -338,9 +379,21 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                             list(self._primitives)
                         ),
                         strict=self._blackbox_strict,
+                        batch=self._batch_limits,
                     )
                 if self._blackbox and apptainer_config is not None:
                     apptainer_config = replace(apptainer_config, env_server_port=port)
+                if resume_previous_session:
+                    if docker_config is not None:
+                        docker_config = replace(
+                            docker_config, resume_previous_session=True
+                        )
+                    if apptainer_config is not None:
+                        apptainer_config = replace(
+                            apptainer_config, resume_previous_session=True
+                        )
+                    if config is not None:
+                        config = replace(config, resume_previous_session=True)
                 result = run_with_rate_limit_retry(
                     docker_config,
                     config,
@@ -352,14 +405,51 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             file_handler.close()
         return result
 
+    def generated_program_spec(self) -> dict[str, Any] | None:
+        """What a worker process needs to load the same program again.
+
+        The GPU batch evaluation can run the policy calls of its worlds in worker
+        processes (see ``robocode.utils.batch_policy_workers``). A worker loads the
+        program from its file with the same import check. Returns None when the
+        program cannot be loaded that way: no program is loaded, or the run gives
+        primitives, which can hold host objects that a worker cannot receive.
+        """
+        if self._generated is None or self._generated_path is None:
+            return None
+        if self._primitives:
+            return None
+        return {
+            "path": str(self._generated_path),
+            "strict_imports": self._blackbox_strict,
+            "action_space": self._action_space,
+            "observation_space": self._state_space,
+        }
+
     def _load_generated(self, path: Path) -> None:
         """Load a GeneratedApproach class from the given file."""
+        self._generated_path = path
         self._generated = load_generated_approach(
             path,
             self._action_space,
             self._state_space,
             self._primitives,
             strict_imports=self._blackbox_strict,
+        )
+
+    def new_generated_instance(self) -> Any:
+        """A new ``GeneratedApproach`` of the loaded program, for one batch world.
+
+        The GPU batch evaluation runs many episodes at the same time, so each world
+        needs its own instance. The class is not loaded again: each instance gets the
+        same spaces and primitives as the loaded one.
+        """
+        if self._generated is None:
+            raise RuntimeError(
+                "No generated approach is loaded (the agent did not produce a "
+                "usable approach.py)."
+            )
+        return type(self._generated)(
+            self._action_space, self._state_space, primitives=self._primitives
         )
 
     def reset(self, state: _ObsType, info: dict[str, Any]) -> None:

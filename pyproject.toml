@@ -28,6 +28,9 @@ dependencies = [
    "anthropic",
    "openai",
    "tenacity",
+   # GPU batch environments (kinder.make_batch). See the MuJoCo override below.
+   "mujoco-warp>=3.11.0,!=4.0.0",
+   "warp-lang>=1.19.0",
 ]
 
 [project.optional-dependencies]
@@ -111,6 +114,15 @@ strict_equality = true
 disallow_untyped_calls = true
 warn_unreachable = true
 exclude = ["venv/*", ".venv/*", "outputs/*", "third-party/*"]
+
+[tool.uv]
+# KinDER pins mujoco~=3.3.0, but MuJoCo Warp (the GPU batch environments,
+# kinder.make_batch) needs MuJoCo 3.11 or later. This override replaces the pin
+# with MuJoCo 4 (see third-party/kindergarden/requirements/dynamic3d_warp.txt).
+# MuJoCo 4.0.0 is excluded: its Newton solver is wrong with sparse Jacobians.
+# The CPU dynamic3d trajectories differ slightly from those on MuJoCo 3.3. To go
+# back to MuJoCo 3.3, remove this override and the two Warp dependencies above.
+override-dependencies = ["mujoco>=3.11.0,!=4.0.0"]
 
 # egl-probe invokes CMake directly and requires the pre-4.0 policy support.
 [tool.uv.extra-build-dependencies]
