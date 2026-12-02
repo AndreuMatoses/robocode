@@ -76,3 +76,19 @@ uv run python -m experiments.strategy_traces.catalog
 - 25 policies with source access use the path `/robocode/third-party/kindergarden`:
   `sudo ln -s "$PWD" /robocode`.
 - Recording runs the model-written policy code of the dataset in the process.
+
+## Local runs
+
+Runs in `outputs/` are not in the dataset tables. `local_runs.py` registers them
+in a local data root with the same tables, and links each run folder there:
+
+```bash
+python -m experiments.strategy_traces.local_runs add outputs/<run> --method opus55-div3
+uv run python -m experiments.strategy_traces.record 'opus55-div3-p*/*/*' \
+    --data outputs/local_runs_data --instances 0 --count 10
+```
+
+A run with several policies (`approach.num_policies` = K, see
+`docs/diverse-policies.md`) becomes K methods, `<method>-p1` ... `<method>-pK`, one
+for each `approach_<i>.py`. The traces then have the same layout as the traces of K
+independent runs. `commits.py` keys each version on its own policy file.

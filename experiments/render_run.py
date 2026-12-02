@@ -95,10 +95,13 @@ def env_config_name(short: str) -> str:
 
 def unpack_archive(archive: Path) -> Path | None:
     """Unpack ``runs/<method>/<env>/seed<N>.tar.gz`` once next to itself and restore
-    ``sandbox/.git`` from the bundle; None if the archive is absent."""
-    if not archive.exists():
-        return None
+    ``sandbox/.git`` from the bundle; None if the archive is absent.
+
+    A local run (see ``strategy_traces/local_runs.py``) has no archive: its run
+    folder is linked at the place of the unpacked archive and used as it is."""
     run_dir = archive.with_name(archive.name.removesuffix(".tar.gz"))
+    if not archive.exists():
+        return run_dir if (run_dir / "sandbox" / ".git").exists() else None
     if not run_dir.exists():
         with tarfile.open(archive) as tar:
             # Members are stored as <method>/<env>/seed<N>/..., rooted at runs/.
@@ -274,6 +277,14 @@ def open_rollout(
     _, env_short, run_seed = run_id.split("/")
     exp_id = str(row.experiment_id)
     blackbox, strict = "__blackbox__" in exp_id, "__strict" in exp_id
+    # A policy of a run with several policies (approach_<i>.py) is its own row.
+    policy_file = row.get("policy_file")
+    policy_file = (
+        None if policy_file is None or pd.isna(policy_file) else str(policy_file)
+    )
+    policy_overrides = (
+        [f"++approach.num_policies={int(row.num_policies)}"] if policy_file else []
+    )
     with tempfile.TemporaryDirectory() as tmp:
         load_dir, source = materialize(data, row, commits, pos, Path(tmp))
         with initialize_config_dir(version_base=None, config_dir=str(CONF_ROOT)):
@@ -289,6 +300,7 @@ def open_rollout(
                     "mcp_tools=[]",
                     f"environment={env_config_name(env_short)}",
                     f"replicate_seed={run_seed.removeprefix('seed')}",
+                    *policy_overrides,
                 ],
             )
         scaled = scale_mujoco_cameras(scale) if scale != 1 else None
@@ -308,6 +320,8 @@ def open_rollout(
                 _partial_=True,
             )(primitives=build_primitives(env, cfg.primitives))
             approach.train()  # loads load_dir/sandbox/approach.py; no agent is run
+            if policy_file:
+                approach.select_policy(policy_file)
             yield Rollout(
                 env=env,
                 approach=approach,

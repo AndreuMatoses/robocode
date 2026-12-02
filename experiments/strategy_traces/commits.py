@@ -81,12 +81,17 @@ def _imported(source: str) -> set[str]:
     return names
 
 
-def policy_files(sandbox: Path, files: dict[str, str]) -> dict[str, str]:
-    """The files of a commit that the policy depends on (path -> blob hash)."""
-    if "approach.py" not in files:
+def policy_files(
+    sandbox: Path, files: dict[str, str], root: str = "approach.py"
+) -> dict[str, str]:
+    """The files of a commit that the policy depends on (path -> blob hash).
+
+    *root* is the policy file: ``approach.py``, or ``approach_<i>.py`` for one
+    policy of a run with several policies."""
+    if root not in files:
         return {}
-    used = {"approach.py": files["approach.py"]}
-    queue = ["approach.py"]
+    used = {root: files[root]}
+    queue = [root]
     text = ""
     while queue:
         source = _blob(sandbox, files[queue.pop()])
@@ -117,10 +122,12 @@ def policy_versions(data: Path, run_id: str) -> list[dict[str, Any]]:
     if run_dir is None:
         raise SystemExit(f"Archive not found: {data / row.archive_path}")
     sandbox = run_dir / "sandbox"
+    root = row.get("policy_file")
+    root = "approach.py" if root is None or pd.isna(root) else str(root)
     out: list[dict[str, Any]] = []
     last_key, last_start = None, None
     for pos, commit in enumerate(commits.itertuples()):
-        used = policy_files(sandbox, _tree(sandbox, str(commit.sha)))
+        used = policy_files(sandbox, _tree(sandbox, str(commit.sha)), root)
         key = (
             hashlib.sha1(json.dumps(sorted(used.items())).encode()).hexdigest()[:12]
             if used
