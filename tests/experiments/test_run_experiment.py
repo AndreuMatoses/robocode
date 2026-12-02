@@ -379,3 +379,80 @@ def test_determinism_check_covers_forked_path(monkeypatch: pytest.MonkeyPatch) -
     assert first["num_steps"] != first["replay2_num_steps"]
     assert first["agrees"] is False
     assert result["determinism_check_agreement_rate"] == 0.0
+
+
+_GOOD_POLICY = """\
+import numpy as np
+
+
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        pass
+
+    def reset(self, state, info):
+        pass
+
+    def get_action(self, state):
+        return np.array([0.5], dtype=np.float32)
+"""
+
+_CRASHING_POLICY = """\
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        pass
+
+    def reset(self, state, info):
+        pass
+
+    def get_action(self, state):
+        raise RuntimeError("policy bug")
+"""
+
+
+def test_evaluate_policy_files_scores_each_file(tmp_path: Path) -> None:
+    """A run with several policies scores each file; a missing file scores 0."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.approaches.agentic_approach import AgenticApproach
+
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils.backends import DEFAULT_BACKEND_CFG
+
+    env = _IncrementEnv()
+    sandbox = tmp_path / "run" / "sandbox"
+    sandbox.mkdir(parents=True)
+    (sandbox / "approach_1.py").write_text(_GOOD_POLICY)
+    (sandbox / "approach_3.py").write_text(_CRASHING_POLICY)
+    approach = AgenticApproach(
+        action_space=env.action_space,
+        observation_space=env.observation_space,
+        seed=0,
+        primitives={},
+        backend=DEFAULT_BACKEND_CFG,
+        output_dir=str(tmp_path / "out"),
+        load_dir=str(tmp_path / "run"),
+        num_policies=3,
+    )
+    approach.train()
+    assert approach.policy_files == ["approach_1.py", "approach_2.py", "approach_3.py"]
+    assert approach.available_policy_files() == ["approach_1.py", "approach_3.py"]
+    cfg = OmegaConf.create(
+        {
+            "eval_timeout": 5,
+            "max_steps": 10,
+            "render_videos": False,
+            "determinism_check_num_episodes": 0,
+        }
+    )
+    results = run_experiment._evaluate_policy_files(  # pylint: disable=protected-access
+        env, approach, cfg, [1, 2], None, False, None, tmp_path / "out"
+    )
+    policies = {p["policy_file"]: p for p in results["policies"]}
+    assert policies["approach_1.py"]["solve_rate"] == 1.0
+    assert policies["approach_1.py"]["per_episode"][0]["num_steps"] == 2
+    assert policies["approach_2.py"]["missing"] is True
+    assert policies["approach_3.py"]["solve_rate"] == 0.0
+    assert policies["approach_3.py"]["num_crashed_episodes"] == 2
+    assert results["num_policies"] == 3
+    assert results["solve_rate"] == pytest.approx(1 / 3)
+    assert results["best_policy_solve_rate"] == 1.0
+    assert results["eval_complete"] is False

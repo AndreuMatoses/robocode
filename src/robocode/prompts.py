@@ -990,6 +990,55 @@ def build_system_prompt(
     return system_prompt
 
 
+def policy_file_names(num_policies: int) -> list[str]:
+    """The policy files of a run: ``approach.py``, or ``approach_1.py`` ... ``_K``."""
+    if num_policies <= 1:
+        return ["approach.py"]
+    return [f"approach_{i}.py" for i in range(1, num_policies + 1)]
+
+
+def _file_list(names: list[str]) -> str:
+    quoted = [f"`{name}`" for name in names]
+    return ", ".join(quoted[:-1]) + ", and " + quoted[-1]
+
+
+def multi_policy_section(num_policies: int, *, client_render: bool) -> str:
+    """The task-prompt paragraph of a run that asks for several policies.
+
+    It states the requirement only: several policies, each solving the task, with
+    different strategies. It describes no strategy. ``client_render`` adds how to
+    render a policy file with env_client (the MCP render_policy tool runs only a
+    file named ``approach.py``).
+    """
+    names = policy_file_names(num_policies)
+    text = (
+        f"MULTIPLE POLICIES. In this task you write {num_policies} policies instead "
+        f"of one, in the files {_file_list(names)}. Do not write an `approach.py`. "
+        "Each file must contain its own class `GeneratedApproach` with the interface "
+        "below, and each policy must solve the task on its own. The "
+        f"{num_policies} policies must use different strategies. Everything this "
+        "prompt says about `approach.py` applies to each of these files. Helper "
+        "modules that several policy files import are allowed."
+    )
+    if client_render:
+        text += (
+            " The render_policy MCP tool runs only a file named `approach.py`; to "
+            "render one of your policy files, call "
+            f'`make_env().render_policy(approach_path="{names[1]}")` in a script.'
+        )
+    return text
+
+
+def multi_policy_system_note(num_policies: int) -> str:
+    """The system-prompt sentence of a run that asks for several policies."""
+    names = policy_file_names(num_policies)
+    return (
+        f" MULTIPLE POLICIES: you write {num_policies} policy files "
+        f"({names[0]} to {names[-1]}) instead of one approach.py. Every "
+        "instruction about approach.py applies to each of them; commit all of them."
+    )
+
+
 def build_interface_spec(
     *,
     class_interface: str,

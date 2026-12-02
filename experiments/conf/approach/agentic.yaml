@@ -9,6 +9,7 @@ load_dir: null
 continue_from: null  # run dir whose agent session to continue (new budget)
 continue_note: null  # extra guidance in the first message of the continuation
 continue_note_file: null  # the same, from a file (see experiments/continue_notes)
+num_policies: 1  # >1: the agent writes approach_1.py ... approach_K.py with different strategies
 container_backend: docker  # docker | apptainer | local
 geometry_prompt: false
 modular_code_prompt: false

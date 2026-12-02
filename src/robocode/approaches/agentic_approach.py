@@ -68,13 +68,12 @@ class AgenticApproach(GeneratedProgramApproach):
 
     def train(self) -> None:
         if self._load_dir is not None:
-            approach_file = self._load_dir / "sandbox" / "approach.py"
-            if not approach_file.exists():
-                raise FileNotFoundError(f"No approach file at {approach_file}")
-            self._load_generated(approach_file)
+            self._sandbox_dir = self._load_dir / "sandbox"
+            self._load_first_policy()
             return
 
         sandbox_dir = self._output_dir / "sandbox"
+        self._sandbox_dir = sandbox_dir
         prompt, system_prompt, init_files = self._build_agentic_prompts()
         resume = False
         if self._continue_from is not None:
@@ -94,6 +93,16 @@ class AgenticApproach(GeneratedProgramApproach):
         self.total_cost_usd = result.total_cost_usd
         self.generation_metrics = result.generation_metrics
 
+        if len(self.policy_files) > 1:
+            # The sandbox reports success for the first policy file only; with
+            # several policies, any written file is evaluated and a missing one is
+            # recorded as missing by the evaluation.
+            if result.error:
+                logger.info(
+                    "Agent stopped (%s); evaluating its policy files.", result.error
+                )
+            self._load_first_policy()
+            return
         if result.success and result.output_file is not None:
             if result.error:
                 logger.info(
@@ -105,12 +114,24 @@ class AgenticApproach(GeneratedProgramApproach):
         else:
             raise RuntimeError(f"Agent failed to generate an approach: {result.error}")
 
+    def _load_first_policy(self) -> None:
+        """Load the first policy file that exists in the sandbox."""
+        available = self.available_policy_files()
+        if not available:
+            raise FileNotFoundError(
+                f"No policy file ({', '.join(self.policy_files)}) in {self._sandbox_dir}"
+            )
+        missing = sorted(set(self.policy_files) - set(available))
+        if missing:
+            logger.warning("Missing policy files: %s", ", ".join(missing))
+        self.select_policy(available[0])
+
     def _prepare_continuation(self, sandbox_dir: Path) -> str:
         """Copy the earlier sandbox here; return the first message to the agent."""
         assert self._continue_from is not None
         source = self._continue_from / "sandbox"
-        if not (source / "approach.py").exists():
-            raise FileNotFoundError(f"No approach.py to continue from in {source}")
+        if not any((source / name).exists() for name in self.policy_files):
+            raise FileNotFoundError(f"No policy file to continue from in {source}")
         if not any((source / ".agent_sessions").glob("**/*.jsonl")):
             raise FileNotFoundError(
                 f"No stored agent session in {source / '.agent_sessions'}"

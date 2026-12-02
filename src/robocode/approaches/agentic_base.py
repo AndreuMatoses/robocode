@@ -85,6 +85,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         max_steps: int | None = None,
         eval_timeout: float = 30.0,
         batch_env: Any = None,
+        num_policies: int = 1,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -169,6 +170,13 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                     self._batch_example_count = int(design_counts[0])
         self._generated: Any = None
         self._generated_path: Path | None = None
+        # num_policies > 1 asks the agent for several policies with different
+        # strategies, in approach_1.py ... approach_K.py (see prompts).
+        if int(num_policies) < 1:
+            raise ValueError("num_policies must be at least 1")
+        self._num_policies = int(num_policies)
+        self._policy_files = prompts.policy_file_names(self._num_policies)
+        self._sandbox_dir: Path | None = None
         self.total_cost_usd: float | None = None
         self.generation_metrics: GenerationMetrics | None = None
 
@@ -213,6 +221,12 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             blackbox=self._blackbox,
             object_centric=self._object_centric,
         )
+        if self._num_policies > 1:
+            section = prompts.multi_policy_section(
+                self._num_policies,
+                client_render=self._blackbox and "render_policy" in self._mcp_tools,
+            )
+            interface_spec = f"{section}\n\n{interface_spec}"
 
         env_description: str | None = None
         if self._env_description_path is not None:
@@ -259,6 +273,8 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             per_instance_count=per_instance_count,
             batch_env=self._batch_limits is not None,
         )
+        if self._num_policies > 1:
+            system_prompt += prompts.multi_policy_system_note(self._num_policies)
         init_files: dict[str, Path] = {}
         if self._blackbox:
             init_files["env_client.py"] = ENV_CLIENT_SRC
@@ -292,7 +308,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             docker_config = DockerSandboxConfig(
                 sandbox_dir=sandbox_dir,
                 init_files=init_files,
-                output_filename="approach.py",
+                output_filename=self._policy_files[0],
                 prompt=prompt,
                 system_prompt=system_prompt,
                 model=self._model,
@@ -312,7 +328,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             apptainer_config = ApptainerSandboxConfig(
                 sandbox_dir=sandbox_dir,
                 init_files=init_files,
-                output_filename="approach.py",
+                output_filename=self._policy_files[0],
                 prompt=prompt,
                 system_prompt=system_prompt,
                 model=self._model,
@@ -332,7 +348,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             config = SandboxConfig(
                 sandbox_dir=sandbox_dir,
                 init_files=init_files,
-                output_filename="approach.py",
+                output_filename=self._policy_files[0],
                 prompt=prompt,
                 system_prompt=system_prompt,
                 model=self._model,
@@ -404,6 +420,25 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             sandbox_logger.removeHandler(file_handler)
             file_handler.close()
         return result
+
+    @property
+    def policy_files(self) -> list[str]:
+        """The policy file names this run asks for (``approach.py`` if one)."""
+        return list(self._policy_files)
+
+    def available_policy_files(self) -> list[str]:
+        """The policy files that exist in the sandbox, in their order."""
+        if self._sandbox_dir is None:
+            return []
+        return [n for n in self._policy_files if (self._sandbox_dir / n).is_file()]
+
+    def select_policy(self, name: str) -> None:
+        """Load the policy file *name* of the sandbox as the active program."""
+        if name not in self._policy_files:
+            raise ValueError(f"{name} is not a policy file of this run")
+        if self._sandbox_dir is None:
+            raise RuntimeError("No sandbox; call train() first")
+        self._load_generated(self._sandbox_dir / name)
 
     def generated_program_spec(self) -> dict[str, Any] | None:
         """What a worker process needs to load the same program again.

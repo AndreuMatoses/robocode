@@ -879,3 +879,20 @@ def test_per_instance_no_doubled_blank_lines_grid():
             has_initial_helpers=helpers,
         )
         assert "\n\n\n" not in prompt, ("cdl", blackbox, geometry, env, helpers)
+
+
+def test_multi_policy_texts():
+    """The several-policies texts name the files and state the requirement only."""
+    assert prompts.policy_file_names(1) == ["approach.py"]
+    assert prompts.policy_file_names(3) == [
+        "approach_1.py",
+        "approach_2.py",
+        "approach_3.py",
+    ]
+    section = prompts.multi_policy_section(3, client_render=True)
+    assert "`approach_1.py`, `approach_2.py`, and `approach_3.py`" in section
+    assert "different strategies" in section
+    assert 'render_policy(approach_path="approach_2.py")' in section
+    assert "render_policy" not in prompts.multi_policy_section(3, client_render=False)
+    note = prompts.multi_policy_system_note(3)
+    assert "approach_1.py to approach_3.py" in note
