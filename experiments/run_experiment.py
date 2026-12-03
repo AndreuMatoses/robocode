@@ -170,16 +170,20 @@ def _evaluate_loaded_program(
     batch_cfg: Any,
     output_dir: Path,
     video_prefix: str = "",
+    per_episode: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate the loaded program of a generalized approach on the eval suite.
 
     Runs the held-out episodes (in GPU batches or one by one), the determinism
-    check, and the count summaries, and returns the results dict.
+    check, and the count summaries, and returns the results dict. With
+    *per_episode* (episodes already scored, see ``run_batch_eval_policies``) the
+    rollouts are skipped and only the summaries and the check run.
     """
     num_eval = len(eval_seeds)
     render = cfg.render_videos
-    per_episode: list[dict[str, Any]] = []
-    if batch_eval:
+    scored = per_episode is not None
+    per_episode = list(per_episode) if per_episode is not None else []
+    if batch_eval and not scored:
         # pylint: disable-next=import-outside-toplevel
         from robocode.utils.batch_eval import run_batch_eval
 
@@ -197,7 +201,7 @@ def _evaluate_loaded_program(
             device=batch_cfg.device,
             policy_workers=batch_cfg.get("policy_workers"),
         )
-    for i, s in enumerate([] if batch_eval else eval_seeds):
+    for i, s in enumerate([] if batch_eval or scored else eval_seeds):
         logger.info("Evaluating episode %d/%d", i + 1, num_eval)
         count = eval_counts[i] if eval_counts is not None else None
         episode_max_steps = (
@@ -343,6 +347,49 @@ def _add_count_regimes(env: Any, results: dict[str, Any]) -> None:
         results["held_out_count_solve_rate"] = count_regimes["held_out"]["solve_rate"]
 
 
+def _combined_policy_episodes(
+    approach: Any,
+    cfg: DictConfig,
+    eval_seeds: list[int],
+    eval_counts: list[int] | None,
+    batch_eval: bool,
+    batch_cfg: Any,
+    env: Any,
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Score all policy files in shared GPU batches, or None if that is not possible.
+
+    It needs the GPU batch evaluation, policy worker processes, and programs that
+    a worker can load (no primitives); otherwise each file is evaluated alone.
+    """
+    available = approach.available_policy_files()
+    if not batch_eval or len(available) < 2:
+        return None
+    if batch_cfg.get("policy_workers") == 0:
+        return None
+    approach.select_policy(available[0])
+    spec = approach.generated_program_spec()
+    if spec is None:
+        return None
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils.batch_eval import run_batch_eval_policies
+
+    sandbox = Path(spec["path"]).parent
+    logger.info("Evaluating %d policy files in shared batches", len(available))
+    return run_batch_eval_policies(
+        env,
+        {**spec, "paths": [str(sandbox / name) for name in available]},
+        available,
+        eval_seeds,
+        eval_counts=eval_counts,
+        max_steps=cfg.max_steps,
+        timeout=cfg.eval_timeout,
+        worlds_per_batch=int(batch_cfg.worlds_per_batch),
+        physics_timestep=batch_cfg.physics_timestep,
+        device=batch_cfg.device,
+        policy_workers=batch_cfg.get("policy_workers"),
+    )
+
+
 def _mean(values: list[float]) -> float:
     return float(np.mean(values)) if values else float("nan")
 
@@ -364,6 +411,9 @@ def _evaluate_policy_files(
     ``solve_rate`` is their mean, ``best_policy_solve_rate`` their maximum.
     """
     available = set(approach.available_policy_files())
+    combined = _combined_policy_episodes(
+        approach, cfg, eval_seeds, eval_counts, batch_eval, batch_cfg, env
+    )
     policies: list[dict[str, Any]] = []
     for name in approach.policy_files:
         if name not in available:
@@ -393,6 +443,7 @@ def _evaluate_policy_files(
             batch_cfg,
             output_dir,
             video_prefix=f"{name.removesuffix('.py')}_",
+            per_episode=combined.get(name) if combined is not None else None,
         )
         policies.append({"policy_file": name, **policy_results})
         logger.info(

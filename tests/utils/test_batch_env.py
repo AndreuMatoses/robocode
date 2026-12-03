@@ -528,3 +528,61 @@ def test_env_server_batch_commands(scooppour_env: Any, tmp_path: Path) -> None:
                 e["num_steps"] == 5 and e["error"] is None for e in result["episodes"]
             )
         sys.modules.pop("approach", None)
+
+
+def _program(step: float) -> str:
+    return (
+        "import numpy as np\n"
+        "class GeneratedApproach:\n"
+        "    def __init__(self, action_space, observation_space, primitives):\n"
+        "        pass\n"
+        "    def reset(self, state, info):\n"
+        "        pass\n"
+        "    def get_action(self, state):\n"
+        f"        return np.array([{step}], dtype=np.float32)\n"
+    )
+
+
+def test_run_batch_eval_policies_shares_batches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Two programs share each batch: one block of worlds per program."""
+    # pylint: disable-next=import-outside-toplevel
+    from gymnasium.spaces import Box
+
+    made: list[_FakeBatch] = []
+
+    def fake_make(env: Any, num_worlds: int, **kwargs: Any) -> _FakeBatch:
+        batch = _FakeBatch(num_worlds, kwargs["horizon"], [4] * num_worlds)
+        made.append(batch)
+        return batch
+
+    monkeypatch.setattr(batch_eval, "make_batch_env", fake_make)
+    monkeypatch.setattr(batch_eval, "repeat_start_states", lambda batch, block: None)
+    (tmp_path / "approach_1.py").write_text(_program(1.0))
+    (tmp_path / "approach_2.py").write_text(_program(0.5))
+    spec = {
+        "path": str(tmp_path / "approach_1.py"),
+        "paths": [str(tmp_path / "approach_1.py"), str(tmp_path / "approach_2.py")],
+        "strict_imports": True,
+        "action_space": Box(-1, 1, (1,)),
+        "observation_space": Box(-np.inf, np.inf, (2,)),
+    }
+    out = batch_eval.run_batch_eval_policies(
+        object(),
+        spec,
+        ["approach_1.py", "approach_2.py"],
+        [11, 12, 13],
+        eval_counts=None,
+        max_steps=10,
+        timeout=5.0,
+        worlds_per_batch=2,
+        policy_workers=2,
+    )
+    # Chunks of 2 and 1 episodes; each batch has 2 blocks (one per program).
+    assert [b.num_worlds for b in made] == [4, 2]
+    assert [r["num_steps"] for r in out["approach_1.py"]] == [4, 4, 4]
+    assert [r["num_steps"] for r in out["approach_2.py"]] == [8, 8, 8]
+    assert all(r["solved"] for rs in out.values() for r in rs)
+    assert [r["batch_seed"] for r in out["approach_2.py"]] == [11, 11, 13]
+    json.dumps(out)

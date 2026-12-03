@@ -30,7 +30,11 @@ from typing import Any
 
 import numpy as np
 
-from robocode.environments.batch_env import make_batch_env, row_state
+from robocode.environments.batch_env import (
+    make_batch_env,
+    repeat_start_states,
+    row_state,
+)
 from robocode.environments.variable_count import VariableCountEnv
 from robocode.utils.batch_policy_workers import PolicyWorkerPool, SerialPolicyRunner
 from robocode.utils.episode import _timed_out_metrics, summarize_determinism_replays
@@ -64,9 +68,17 @@ def _run_one_batch(
     timeout: float,
     physics_timestep: float | None,
     device: str | None,
+    programs: int = 1,
 ) -> list[dict[str, Any]]:
-    """Run one batch of episodes; return one record per world."""
+    """Run one batch of episodes; return one record per world.
+
+    With *programs* = K > 1, the batch has K blocks of *num_worlds* worlds: block
+    k runs program k (see ``PolicyWorkerPool``) from the same start states as the
+    first block. The records are in world order, block after block.
+    """
     object_centric = isinstance(env, VariableCountEnv)
+    episodes = num_worlds
+    num_worlds = episodes * programs
     batch = make_batch_env(
         env,
         num_worlds,
@@ -77,6 +89,8 @@ def _run_one_batch(
         device=device,
     )
     try:
+        if programs > 1:
+            repeat_start_states(batch, episodes)
         info: dict[str, Any] = {} if count is None else {"object_count": count}
 
         def state_of(obs: np.ndarray, world: int) -> Any:
@@ -122,7 +136,11 @@ def _run_one_batch(
                 record = {**_crashed(RuntimeError(), count), "error": value}
                 stop(world, record)
 
-        runner.begin(num_worlds, timeout)
+        runner.begin(
+            num_worlds,
+            timeout,
+            [w // episodes for w in range(num_worlds)] if programs > 1 else None,
+        )
         obs = batch.reset().numpy()
         results = runner.reset_act(
             {w: (state_of(obs, w), dict(info)) for w in range(num_worlds)}
@@ -363,3 +381,106 @@ def run_batch_determinism_check(
         "determinism_check_agreement_rate": summary["agreement_rate"],
         "determinism_check": summary,
     }
+
+
+def run_batch_eval_policies(
+    env: Any,
+    spec: dict[str, Any],
+    names: list[str],
+    eval_seeds: list[int],
+    *,
+    eval_counts: list[int] | None,
+    max_steps: int,
+    timeout: float,
+    worlds_per_batch: int,
+    physics_timestep: float | None = None,
+    device: str | None = None,
+    policy_workers: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Evaluate several programs on the eval suite in shared GPU batches.
+
+    *spec* is a ``generated_program_spec`` with ``paths``, one per name in
+    *names*. The episodes are split into batches as in ``run_batch_eval`` (same
+    chunks, same batch seeds), and each batch holds one block of worlds per
+    program, all blocks from the same start states. So each program meets the
+    same episodes, and K programs need one batch instead of K. Returns, for each
+    name, one record per eval seed in the order of *eval_seeds*.
+    """
+    if worlds_per_batch < 1:
+        raise ValueError("worlds_per_batch must be at least 1")
+    programs = len(names)
+    if len(spec["paths"]) != programs:
+        raise ValueError("Give one path in the spec for each name")
+    largest = max(worlds_per_batch, 1) * programs
+    num_workers = (
+        min(largest, max(1, (os.cpu_count() or 2) // 2))
+        if policy_workers is None
+        else max(1, int(policy_workers))
+    )
+    runner = PolicyWorkerPool(spec, num_workers)
+    per_program: list[list[dict[str, Any] | None]] = [
+        [None] * len(eval_seeds) for _ in names
+    ]
+    try:
+        groups: dict[int | None, list[int]] = {}
+        for i in range(len(eval_seeds)):
+            count = eval_counts[i] if eval_counts is not None else None
+            groups.setdefault(count, []).append(i)
+        for count, indices in groups.items():
+            episode_max_steps = (
+                env.max_steps_for_count(count)
+                if count is not None and isinstance(env, VariableCountEnv)
+                else max_steps
+            )
+            for first in range(0, len(indices), worlds_per_batch):
+                chunk = indices[first : first + worlds_per_batch]
+                seed = int(eval_seeds[chunk[0]])
+                logger.info(
+                    "Batch eval: %d episodes x %d programs, count=%s, batch seed %d, "
+                    "%d steps",
+                    len(chunk),
+                    programs,
+                    count,
+                    seed,
+                    episode_max_steps,
+                )
+                try:
+                    records = _run_one_batch(
+                        env,
+                        runner,
+                        count=count,
+                        num_worlds=len(chunk),
+                        seed=seed,
+                        max_steps=episode_max_steps,
+                        timeout=timeout,
+                        physics_timestep=physics_timestep,
+                        device=device,
+                        programs=programs,
+                    )
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    logger.exception(
+                        "Batch eval of count=%s, seed %d failed", count, seed
+                    )
+                    records = [
+                        {**_crashed(exc, count), "batch_seed": seed, "batch_world": w}
+                        for w in range(len(chunk) * programs)
+                    ]
+                for k, name in enumerate(names):
+                    block = records[k * len(chunk) : (k + 1) * len(chunk)]
+                    for index, record in zip(chunk, block, strict=True):
+                        per_program[k][index] = {**record, "batch_programs": programs}
+                    logger.info(
+                        "Batch eval: count=%s, batch seed %d, %s: %d/%d solved",
+                        count,
+                        seed,
+                        name,
+                        sum(1 for r in block if r.get("solved")),
+                        len(chunk),
+                    )
+    finally:
+        runner.close()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name, records_of in zip(names, per_program, strict=True):
+        assert all(record is not None for record in records_of)
+        out[name] = [record for record in records_of if record is not None]
+    return out

@@ -156,3 +156,20 @@ def batch_state_layout(batch: Any) -> dict[str, Any]:
 def row_state(batch: Any, row: np.ndarray) -> Any:
     """The ``ObjectCentricState`` of one row of the batch observation (host side)."""
     return batch.observation_space.devectorize(np.asarray(row, dtype=np.float32))
+
+
+def repeat_start_states(batch: Any, block: int) -> None:
+    """Give world ``i`` the start state of world ``i % block``.
+
+    For K programs on the same episodes: a batch of ``K * block`` worlds in which
+    each block of ``block`` worlds starts from the same states as the first block.
+    A full ``reset()`` afterwards puts each world in its (repeated) start state.
+    """
+    total = int(batch.num_worlds)
+    if block < 1 or total % block:
+        raise ValueError(f"{total} worlds are not whole blocks of {block}")
+    # The start states are device arrays of the KinDER batch environment.
+    for name in ("_start_qpos", "_start_qvel"):
+        array = getattr(batch, name)
+        values = array.numpy()
+        array.assign(np.tile(values[:block], (total // block, 1)))

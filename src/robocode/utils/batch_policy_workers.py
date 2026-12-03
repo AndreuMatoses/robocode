@@ -68,7 +68,7 @@ def _call(
 class _Worlds:
     """The policies and clocks of some worlds, and the two combined calls."""
 
-    def __init__(self, make_policy: Callable[[], Any], timeout: float) -> None:
+    def __init__(self, make_policy: Callable[[int], Any], timeout: float) -> None:
         self._make_policy = make_policy
         self._timeout = timeout
         self.policies: dict[int, Any] = {}
@@ -81,7 +81,7 @@ class _Worlds:
             clock = _PolicyClock(self._timeout)
             self.clocks[world] = clock
             try:
-                policy = self._make_policy()
+                policy = self._make_policy(world)
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 results[world] = ("error", f"{type(exc).__name__}: {exc}")
                 continue
@@ -137,10 +137,15 @@ class SerialPolicyRunner:
         self._make_policy = make_policy
         self._worlds: _Worlds | None = None
 
-    def begin(self, num_worlds: int, timeout: float) -> None:
-        """Start a new batch of *num_worlds* episodes."""
+    def begin(
+        self, num_worlds: int, timeout: float, policy_index: list[int] | None = None
+    ) -> None:
+        """Start a new batch of *num_worlds* episodes (one program only)."""
         del num_worlds
-        self._worlds = _Worlds(self._make_policy, timeout)
+        if policy_index is not None and any(policy_index):
+            raise ValueError("The in-process runner holds one program")
+        make_policy = self._make_policy
+        self._worlds = _Worlds(lambda world: make_policy(), timeout)
 
     def reset_act(self, items: dict[int, Any]) -> dict[int, Result]:
         """See ``_Worlds.reset_act``."""
@@ -165,20 +170,26 @@ def _worker_main(conn: Connection, spec: dict[str, Any]) -> None:
     """Serve the policy calls of the worlds that the parent gives this worker."""
     # Ctrl-C goes to the whole process group; the parent handles it and closes us.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # One program ("path"), or several ("paths") whose worlds share the batches.
+    paths = [Path(p) for p in spec.get("paths") or [spec["path"]]]
+    classes = []
     try:
-        first = load_generated_approach(
-            Path(spec["path"]),
-            spec["action_space"],
-            spec["observation_space"],
-            {},
-            strict_imports=bool(spec["strict_imports"]),
-        )
+        for path in paths:
+            loaded = load_generated_approach(
+                path,
+                spec["action_space"],
+                spec["observation_space"],
+                {},
+                strict_imports=bool(spec["strict_imports"]),
+            )
+            classes.append(type(loaded))
     except BaseException as exc:  # pylint: disable=broad-exception-caught
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
         return
-    cls = type(first)
+    index: list[int] = []
 
-    def make_policy() -> Any:
+    def make_policy(world: int) -> Any:
+        cls = classes[index[world]] if index else classes[0]
         return cls(spec["action_space"], spec["observation_space"], primitives={})
 
     conn.send(("ok", None))
@@ -189,7 +200,9 @@ def _worker_main(conn: Connection, spec: dict[str, Any]) -> None:
         except EOFError:
             return
         if kind == "begin":
-            worlds = _Worlds(make_policy, float(payload))
+            timeout, policy_index = payload
+            index[:] = policy_index or []
+            worlds = _Worlds(make_policy, float(timeout))
             conn.send(("ok", None))
         elif kind == "reset_act":
             conn.send(("ok", worlds.reset_act(payload)))
@@ -299,10 +312,17 @@ class PolicyWorkerPool:
                     results[world] = reply[world]
         return results
 
-    def begin(self, num_worlds: int, timeout: float) -> None:
-        """Start a new batch: each worker drops its old policies and clocks."""
+    def begin(
+        self, num_worlds: int, timeout: float, policy_index: list[int] | None = None
+    ) -> None:
+        """Start a new batch: each worker drops its old policies and clocks.
+
+        *policy_index* gives the program of each world (an index into the
+        ``paths`` of the spec); None runs the single program in all worlds.
+        """
         del num_worlds
-        self._exchange("begin", {i: timeout for i in range(self.num_workers)})
+        payload = (timeout, policy_index)
+        self._exchange("begin", {i: payload for i in range(self.num_workers)})
 
     def reset_act(self, items: dict[int, Any]) -> dict[int, Result]:
         """See ``_Worlds.reset_act``."""
