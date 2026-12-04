@@ -85,7 +85,20 @@ def write_compressed(
     part.replace(path)
 
 
-PALETTE = ["#e6550d", "#3182bd", "#31a354", "#756bb1", "#d6616b", "#636363"]
+PALETTE = [
+    "#e6550d",
+    "#3182bd",
+    "#31a354",
+    "#756bb1",
+    "#d6616b",
+    "#636363",
+    "#bcbd22",
+    "#17becf",
+    "#8c564b",
+    "#e377c2",
+    "#393b79",
+    "#7f7f00",
+]
 _FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 _FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
