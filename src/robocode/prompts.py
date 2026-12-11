@@ -1002,13 +1002,22 @@ def _file_list(names: list[str]) -> str:
     return ", ".join(quoted[:-1]) + ", and " + quoted[-1]
 
 
-def multi_policy_section(num_policies: int, *, client_render: bool) -> str:
+DEFAULT_DIVERSITY_QUALIFIER = "different"
+
+
+def multi_policy_section(
+    num_policies: int,
+    *,
+    client_render: bool,
+    diversity_qualifier: str = DEFAULT_DIVERSITY_QUALIFIER,
+) -> str:
     """The task-prompt paragraph of a run that asks for several policies.
 
     It states the requirement only: several policies, each solving the task, with
-    different strategies. It describes no strategy. ``client_render`` adds how to
-    render a policy file with env_client (the MCP render_policy tool runs only a
-    file named ``approach.py``).
+    different strategies. It describes no strategy. ``diversity_qualifier`` is the
+    adjective before "strategies" (default "different"; for example "semantically
+    different"). ``client_render`` adds how to render a policy file with env_client
+    (the MCP render_policy tool runs only a file named ``approach.py``).
     """
     names = policy_file_names(num_policies)
     text = (
@@ -1016,7 +1025,8 @@ def multi_policy_section(num_policies: int, *, client_render: bool) -> str:
         f"of one, in the files {_file_list(names)}. Do not write an `approach.py`. "
         "Each file must contain its own class `GeneratedApproach` with the interface "
         "below, and each policy must solve the task on its own. The "
-        f"{num_policies} policies must use different strategies. Everything this "
+        f"{num_policies} policies must use {diversity_qualifier.strip()} strategies. "
+        "Everything this "
         "prompt says about `approach.py` applies to each of these files. Helper "
         "modules that several policy files import are allowed."
     )

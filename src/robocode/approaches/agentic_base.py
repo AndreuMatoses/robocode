@@ -86,6 +86,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         eval_timeout: float = 30.0,
         batch_env: Any = None,
         num_policies: int = 1,
+        diversity_qualifier: str = prompts.DEFAULT_DIVERSITY_QUALIFIER,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -176,6 +177,9 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             raise ValueError("num_policies must be at least 1")
         self._num_policies = int(num_policies)
         self._policy_files = prompts.policy_file_names(self._num_policies)
+        if not str(diversity_qualifier).strip():
+            raise ValueError("diversity_qualifier must not be empty")
+        self._diversity_qualifier = str(diversity_qualifier)
         self._sandbox_dir: Path | None = None
         self.total_cost_usd: float | None = None
         self.generation_metrics: GenerationMetrics | None = None
@@ -225,6 +229,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             section = prompts.multi_policy_section(
                 self._num_policies,
                 client_render=self._blackbox and "render_policy" in self._mcp_tools,
+                diversity_qualifier=self._diversity_qualifier,
             )
             interface_spec = f"{section}\n\n{interface_spec}"
 

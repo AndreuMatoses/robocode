@@ -896,3 +896,14 @@ def test_multi_policy_texts():
     assert "render_policy" not in prompts.multi_policy_section(3, client_render=False)
     note = prompts.multi_policy_system_note(3)
     assert "approach_1.py to approach_3.py" in note
+
+
+def test_multi_policy_diversity_qualifier():
+    """The qualifier replaces only the adjective before "strategies"."""
+    default = prompts.multi_policy_section(10, client_render=False)
+    assert "The 10 policies must use different strategies." in default
+    semantic = prompts.multi_policy_section(
+        10, client_render=False, diversity_qualifier="semantically different"
+    )
+    assert "The 10 policies must use semantically different strategies." in semantic
+    assert semantic.replace("semantically different", "different") == default
