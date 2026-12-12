@@ -298,6 +298,10 @@ class ClaudeBackend(AgentBackend):
         output_token_limit_hit = False
         prompt_too_long_hit = False
         api_error_hit = False
+        # Background tasks the CLI stopped after the agent's latest message. A
+        # nonzero value at the end means the agent ended its turn to wait for them
+        # and the session ended with them (they are killed with the CLI).
+        killed_since_assistant = 0
         mcp_log: Path | None = None
         num_tool_calls = 0
         num_autocompactions = 0
@@ -407,6 +411,9 @@ class ClaudeBackend(AgentBackend):
                         meta.get("trigger"),
                         meta.get("pre_tokens"),
                     )
+                elif subtype == "task_updated":
+                    if (msg.get("patch") or {}).get("status") == "killed":
+                        killed_since_assistant += 1
                 elif subtype not in ("status", "thinking_tokens"):
                     # thinking_tokens fires on every reasoning chunk and floods
                     # the logs; other system events are rare diagnostics, so keep
@@ -415,6 +422,7 @@ class ClaudeBackend(AgentBackend):
 
             if msg_type == "assistant":
                 num_turns += 1
+                killed_since_assistant = 0
                 if self._max_turns > 0 and num_turns > self._max_turns:
                     logger.warning(
                         "Turn limit reached: %d >= %d, terminating",
@@ -574,6 +582,7 @@ class ClaudeBackend(AgentBackend):
             output_token_limit_hit=output_token_limit_hit,
             prompt_too_long_hit=prompt_too_long_hit,
             api_error_hit=api_error_hit,
+            interrupted_background_tasks=killed_since_assistant,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,

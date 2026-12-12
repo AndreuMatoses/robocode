@@ -114,6 +114,15 @@ class GenerationMetrics:
     unconfirmed_solution_retries: int = 0
     aborted_tokens: int = 0
     aborted_cost_usd: float = 0.0
+    # Sessions that ended while background tasks (subagents, background shells)
+    # still ran: the CLI stopped them and the harness resumed the conversation
+    # with the remaining budget. The resumed segments are part of the final
+    # cumulative cost and tokens; their turns, tool calls, and wall time are
+    # added to the totals above.
+    subagent_resumes: int = 0
+    # Background tasks that the CLI stopped at the end of the final segment (0
+    # unless the resume limit or the budget stopped the run).
+    interrupted_background_tasks: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -156,6 +165,8 @@ class GenerationMetrics:
             "gen_unconfirmed_solution_retries": self.unconfirmed_solution_retries,
             "gen_aborted_tokens": self.aborted_tokens,
             "gen_aborted_cost_usd": self.aborted_cost_usd,
+            "gen_subagent_resumes": self.subagent_resumes,
+            "gen_interrupted_background_tasks": self.interrupted_background_tasks,
         }
 
 
@@ -173,6 +184,9 @@ class SandboxResult:
     unconfirmed_solution: bool = False
     # A transient server-side API failure (5xx) ended the session early.
     api_error_hit: bool = False
+    # Background tasks that the CLI stopped after the agent's last message: the
+    # agent ended its turn to wait for them, which ended the session.
+    interrupted_background_tasks: int = 0
     generation_metrics: GenerationMetrics | None = None
 
 
@@ -189,6 +203,7 @@ class _StreamParseResult:
     prompt_too_long_hit: bool = False
     unconfirmed_solution: bool = False
     api_error_hit: bool = False
+    interrupted_background_tasks: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0

@@ -56,6 +56,21 @@ _API_ERROR_RESUME_PROMPT = (
     "Continue the task from where the previous request failed with a transient "
     "server error. Use tools directly and finish the implementation."
 )
+# A Claude CLI session in print mode ends when the agent ends its turn, and the
+# CLI then stops the agent's background tasks (subagents, background shells). An
+# agent that ends its turn to wait for them ("I'll continue once it reports back")
+# thus ends its run early. The harness resumes such a session with the budget it
+# has left. The message is neutral: it states what happened and gives no hint.
+# experiments/continue_notes/interrupted_subagents.md holds the same text for a
+# manual continuation (a test keeps the two equal).
+SUBAGENT_RESUME_PROMPT = (
+    "Your previous session ended while background subagents were still running. "
+    "They were stopped, and their results were lost. Continue the task."
+)
+_MAX_SUBAGENT_RESUMES = 5
+# Do not resume with less budget than this: the resumed session would only read
+# the transcript back and stop.
+_MIN_SUBAGENT_RESUME_BUDGET_USD = 0.50
 
 
 def run_async(make_coro: Callable[[], Any]) -> SandboxResult:
@@ -213,9 +228,16 @@ def run_with_rate_limit_retry(
     unconfirmed_solution_retries = 0
     continued_solution_cost = 0.0
     api_error_retries = 0
+    # Segments of a session that the harness resumed after the CLI stopped the
+    # agent's background tasks. Their cost and tokens are in the cumulative totals
+    # of the later segments; their per-process counts are added here.
+    subagent_resumes = 0
+    resumed_turns = 0
+    resumed_tool_calls = 0
+    resumed_wall_time_s = 0.0
 
     def finish(latest: SandboxResult) -> SandboxResult:
-        return _fold_retry_metrics(
+        folded = _fold_retry_metrics(
             latest,
             aborted_tokens,
             aborted_cost,
@@ -226,6 +248,42 @@ def run_with_rate_limit_retry(
             continued_solution_cost,
             api_error_retries,
         )
+        base = folded.generation_metrics or GenerationMetrics()
+        metrics = replace(
+            base,
+            subagent_resumes=subagent_resumes,
+            interrupted_background_tasks=latest.interrupted_background_tasks,
+        )
+        if subagent_resumes:
+            metrics = replace(
+                metrics,
+                num_turns=metrics.num_turns + resumed_turns,
+                num_tool_calls=metrics.num_tool_calls + resumed_tool_calls,
+                wall_time_s=(metrics.wall_time_s or 0.0) + resumed_wall_time_s,
+            )
+        return replace(folded, generation_metrics=metrics)
+
+    def subagent_resume_budget(latest: SandboxResult) -> tuple[float, str | None]:
+        """The budget for resuming *latest*, or why it cannot be resumed.
+
+        Claude's ``total_cost_usd`` is cumulative over a resumed conversation, so
+        the spend so far is the latest total (which includes any earlier segment).
+        """
+        if subagent_resumes >= _MAX_SUBAGENT_RESUMES:
+            return 0.0, f"the resume limit ({_MAX_SUBAGENT_RESUMES}) is reached"
+        metrics = latest.generation_metrics or GenerationMetrics()
+        if metrics.turn_limit_hit:
+            return 0.0, "the turn limit ended the session"
+        if (metrics.stop_reason or "").startswith("error"):
+            return 0.0, f"the session ended with {metrics.stop_reason}"
+        if original_budget <= 0:
+            return 0.0, None
+        if latest.total_cost_usd is None:
+            return 0.0, "the session did not report its cost"
+        remaining = original_budget - latest.total_cost_usd
+        if remaining < _MIN_SUBAGENT_RESUME_BUDGET_USD:
+            return 0.0, f"only ${remaining:.2f} of the budget is left"
+        return remaining, None
 
     def budget_stop_reason(latest: SandboxResult) -> str | None:
         """Explain why another process cannot safely receive carried budget."""
@@ -245,6 +303,56 @@ def run_with_rate_limit_retry(
         prompt_too_long = result.prompt_too_long_hit
         unconfirmed_solution = result.unconfirmed_solution
         api_errored = result.api_error_hit
+        other_interruption = any(
+            (
+                rate_limited,
+                output_token_limited,
+                prompt_too_long,
+                unconfirmed_solution,
+                api_errored,
+            )
+        )
+        if result.interrupted_background_tasks > 0 and not other_interruption:
+            budget, reason = subagent_resume_budget(result)
+            if reason is not None:
+                logger.warning(
+                    "The session ended while %d background task(s) ran; not "
+                    "resuming because %s.",
+                    result.interrupted_background_tasks,
+                    reason,
+                )
+                return finish(result)
+            metrics = result.generation_metrics or GenerationMetrics()
+            remaining_turns = (
+                original_turns - aborted_turns - resumed_turns - metrics.num_turns
+                if original_turns
+                else 0
+            )
+            if original_turns and remaining_turns <= 0:
+                logger.warning("Not resuming: the turn budget is exhausted.")
+                return finish(result)
+            subagent_resumes += 1
+            resumed_turns += metrics.num_turns
+            resumed_tool_calls += metrics.num_tool_calls
+            resumed_wall_time_s += metrics.wall_time_s or 0.0
+            logger.warning(
+                "The session ended while %d background task(s) ran (the agent ended "
+                "its turn to wait for them); resuming with $%.2f of budget "
+                "(resume %d/%d).",
+                result.interrupted_background_tasks,
+                budget,
+                subagent_resumes,
+                _MAX_SUBAGENT_RESUMES,
+            )
+            active = replace(
+                active,
+                resume_previous_session=True,
+                prompt=SUBAGENT_RESUME_PROMPT,
+                max_budget_usd=budget,
+                max_turns=remaining_turns,
+            )
+            continue
+
         if not any(
             (
                 rate_limited,

@@ -339,6 +339,7 @@ def _stream_result_to_sandbox_result(
         prompt_too_long_hit=stream.prompt_too_long_hit,
         api_error_hit=stream.api_error_hit,
         stop_reason=stream.stop_reason,
+        interrupted_background_tasks=stream.interrupted_background_tasks,
         model_usage=stream.model_usage,
     )
 
@@ -356,6 +357,7 @@ def _stream_result_to_sandbox_result(
             output_file=None,
             error=stream.error_text,
             total_cost_usd=cost,
+            interrupted_background_tasks=stream.interrupted_background_tasks,
             rate_limit_reset=stream.rate_limit_reset,
             output_token_limit_hit=stream.output_token_limit_hit,
             prompt_too_long_hit=stream.prompt_too_long_hit,
@@ -375,6 +377,7 @@ def _stream_result_to_sandbox_result(
             output_file=output_path,
             error=stream.error_text,
             total_cost_usd=cost,
+            interrupted_background_tasks=stream.interrupted_background_tasks,
             generation_metrics=metrics,
         )
     return SandboxResult(
@@ -382,6 +385,7 @@ def _stream_result_to_sandbox_result(
         output_file=None,
         error=stream.error_text or f"Output file not found: {output_filename}",
         total_cost_usd=cost,
+        interrupted_background_tasks=stream.interrupted_background_tasks,
         generation_metrics=metrics,
     )
 
