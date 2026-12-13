@@ -93,6 +93,18 @@ A run with several policies (`approach.num_policies` = K, see
 for each `approach_<i>.py`. The traces then have the same layout as the traces of K
 independent runs. `commits.py` keys each version on its own policy file.
 
+### Physics timestep
+
+The agents of the GPU batch runs (`batch_env.agent: true`) develop their policies
+in the batch environment, which steps the physics at 0.002 s. The CPU environment
+steps at 0.0005 s, and fast motions depend on it: some Tossing3D throws that solve
+every batch episode miss every CPU episode at 0.0005 s, and solve them at 0.002 s.
+So `record.py` rolls each policy out at the timestep its agent developed in
+(`--physics-timestep auto`, the default): 0.002 s for a batch run, 0.0005 s for
+the dataset runs and the other local runs. `--physics-timestep batch|cpu|<seconds>`
+sets it for all runs. `meta.json` records it as `physics_timestep` (and `dt`).
+See `physics.py`.
+
 ## Annotated ghost videos
 
 `ghost_annotated.py` draws several traces of one scene as one ghost video, with a

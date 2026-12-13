@@ -42,7 +42,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from experiments.render_run import DEFAULT_DATA, max_steps_for, open_rollout
+from experiments.render_run import (
+    DEFAULT_DATA,
+    load_tables,
+    max_steps_for,
+    open_rollout,
+)
 from experiments.results_viewer import _ActionRecorder
 from experiments.strategy_traces import render2d, replay_bullet
 from experiments.strategy_traces.backend import (
@@ -57,6 +62,12 @@ from experiments.strategy_traces.commits import (
     select_commits,
 )
 from experiments.strategy_traces.entities import robot_env
+from experiments.strategy_traces.physics import (
+    AUTO,
+    parse_timestep,
+    run_timestep,
+    set_cpu_timestep,
+)
 from experiments.strategy_traces.recorder import STEP_COLUMNS
 from experiments.strategy_traces.replay import (
     render_camera_name,
@@ -123,6 +134,12 @@ def record_run(args: argparse.Namespace, run_id: str) -> None:
     """Record every requested instance of one run at one commit."""
     configure_gl_backend()
     backend = backend_of_scenario(run_id.split("/")[1])
+    dt = args.physics_timestep
+    if dt == AUTO:
+        dt = run_timestep(load_tables(args.data, run_id)[0])
+    if backend == "mujoco":
+        # Roll out at the physics timestep the agent developed in (see physics.py).
+        set_cpu_timestep(dt)
     with open_rollout(args.data, run_id, args.commit) as ro, recording(backend) as slot:
         commit = ro.commits.iloc[ro.pos]
         print(f"{run_id} commit {ro.pos}/{len(ro.commits) - 1}: {commit.subject}")
@@ -157,6 +174,7 @@ def record_run(args: argparse.Namespace, run_id: str) -> None:
                 "fps": FPS,
                 "camera": camera,
                 "dt": recorder.dt,
+                "physics_timestep": dt if backend == "mujoco" else None,
                 "num_ticks": recorder.tick,
                 "step_columns": STEP_COLUMNS,
                 **recorder.emap.to_json(),
@@ -238,6 +256,14 @@ def main() -> None:
     )
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument(
+        "--physics-timestep",
+        type=parse_timestep,
+        default=AUTO,
+        help="MuJoCo timestep of the rollouts: 'auto' (default: 0.002 s for a run "
+        "whose agent used the GPU batch, else 0.0005 s), 'batch' (0.002 s), "
+        "'cpu' (0.0005 s), or seconds",
+    )
     args = parser.parse_args()
 
     runs = matching_runs(args.data, args.runs)
@@ -253,6 +279,7 @@ def main() -> None:
     passthrough += ["--count", str(args.count)] if args.count is not None else []
     passthrough += ["--force"] if args.force else []
     passthrough += ["--no-video"] if args.no_video else []
+    passthrough += ["--physics-timestep", str(args.physics_timestep)]
 
     def work(task: tuple[str, int]) -> tuple[tuple[str, int], int, str]:
         run_id, commit = task
