@@ -22,6 +22,13 @@ eval_timeout: 60
 determinism_check_num_episodes: 10
 render_videos: false
 record_approach_history: false
+# Strict black box only: packages the policy may import besides the standard
+# library, numpy and scipy (for example [torch]), and the agent image that
+# installs them (for example robocode-strict-blackbox-torch, made by
+# docker/build_strict_blackbox.sh --torch). The host must have them too, for the
+# evaluation.
+strict_extra_packages: []
+strict_image: null
 # GPU batch environments (MuJoCo Warp, kinder.make_batch) for the dynamic3d tasks
 # of the TidyBot and the Sprout. See third-party/kindergarden/docs/batch_envs.md.
 batch_env:

@@ -525,3 +525,38 @@ def test_strict_loader_isolates_same_named_siblings_between_sandboxes(
         assert Path(helper.__file__).is_relative_to(tmp_path / "second")
     finally:
         sys.modules.pop("shared_policy_helper", None)
+
+
+def test_extra_packages_extend_the_allowlist(tmp_path, monkeypatch) -> None:
+    """A run can allow extra packages; the check and the description follow it."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils import strict_blackbox as sb
+
+    monkeypatch.delenv("ROBOCODE_STRICT_EXTRA_PACKAGES", raising=False)
+    entry = tmp_path / "approach.py"
+    entry.write_text("import torch\n")
+    with pytest.raises(sb.StrictImportError):
+        sb.check_strict_imports(entry)
+    assert "`torch`" not in sb.strict_allowlist_description()
+    sb.set_strict_extra_packages(["torch"])
+    try:
+        assert sb.check_strict_imports(entry) == {"torch"}
+        assert "`torch`" in sb.strict_allowlist_description()
+    finally:
+        sb.set_strict_extra_packages([])
+    assert sb.strict_allowed_packages() == sb.STRICT_ALLOWED_PACKAGES
+
+
+def test_strict_image_override(monkeypatch) -> None:
+    """The agent image of a strict run can be replaced; None keeps the default."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils import strict_blackbox as sb
+
+    monkeypatch.delenv("ROBOCODE_STRICT_IMAGE", raising=False)
+    assert sb.strict_blackbox_image() == sb.STRICT_BLACKBOX_IMAGE
+    sb.set_strict_image("robocode-strict-blackbox-torch")
+    try:
+        assert sb.strict_blackbox_image() == "robocode-strict-blackbox-torch"
+    finally:
+        sb.set_strict_image(None)
+    assert sb.strict_blackbox_image() == sb.STRICT_BLACKBOX_IMAGE

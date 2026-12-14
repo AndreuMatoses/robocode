@@ -504,6 +504,17 @@ def _main(cfg: DictConfig) -> float:
             "evaluation rollout. Use a large value for an effectively unlimited budget."
         )
 
+    # Per-run extensions of the strict black box: extra importable packages and the
+    # agent image that installs them (empty and null keep the defaults).
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils.strict_blackbox import (
+        set_strict_extra_packages,
+        set_strict_image,
+    )
+
+    set_strict_extra_packages(list(cfg.get("strict_extra_packages") or []))
+    set_strict_image(cfg.get("strict_image"))
+
     env = hydra.utils.instantiate(cfg.environment)
 
     # Whitebox telemetry instruments specific registered env classes, so an

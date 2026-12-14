@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -38,6 +39,42 @@ _FORBIDDEN_MODULES: frozenset[str] = _DYNAMIC_IMPORT_MODULES | {"env_client"}
 STRICT_BLACKBOX_IMAGE = "robocode-strict-blackbox"
 STRICT_BLACKBOX_PYTHON = "/opt/robocode-strict/bin/python"
 
+# Per-run extensions, set by run_experiment.py from the config. Environment
+# variables, so that the policy worker processes of the evaluation inherit them.
+_EXTRA_PACKAGES_ENV = "ROBOCODE_STRICT_EXTRA_PACKAGES"
+_IMAGE_ENV = "ROBOCODE_STRICT_IMAGE"
+
+
+def set_strict_extra_packages(packages: list[str] | tuple[str, ...]) -> None:
+    """Allow *packages* (for example ``["torch"]``) besides numpy and scipy.
+
+    The image of the run must install them (see ``set_strict_image``).
+    """
+    names = sorted({str(p).strip() for p in packages if str(p).strip()})
+    if names:
+        os.environ[_EXTRA_PACKAGES_ENV] = ",".join(names)
+    else:
+        os.environ.pop(_EXTRA_PACKAGES_ENV, None)
+
+
+def strict_allowed_packages() -> frozenset[str]:
+    """The packages a strict program may import: numpy, scipy, and the run's extras."""
+    extra = os.environ.get(_EXTRA_PACKAGES_ENV, "")
+    return STRICT_ALLOWED_PACKAGES | {p for p in extra.split(",") if p}
+
+
+def set_strict_image(image: str | None) -> None:
+    """Use *image* instead of ``STRICT_BLACKBOX_IMAGE`` for the agent container."""
+    if image:
+        os.environ[_IMAGE_ENV] = str(image)
+    else:
+        os.environ.pop(_IMAGE_ENV, None)
+
+
+def strict_blackbox_image() -> str:
+    """The Docker image of the strict agent container for this run."""
+    return os.environ.get(_IMAGE_ENV) or STRICT_BLACKBOX_IMAGE
+
 
 class StrictImportError(ValueError):
     """A strict-blackbox program imports something outside its allowlist."""
@@ -45,7 +82,7 @@ class StrictImportError(ValueError):
 
 def strict_allowlist_description() -> str:
     """The allowlist in prose, shared by the agent prompt and the rejection message."""
-    packages = ", ".join(f"`{name}`" for name in sorted(STRICT_ALLOWED_PACKAGES))
+    packages = ", ".join(f"`{name}`" for name in sorted(strict_allowed_packages()))
     dynamic = ", ".join(f"`{name}`" for name in sorted(_DYNAMIC_IMPORT_MODULES))
     return (
         f"the Python standard library, {packages}, and sibling files "
@@ -178,6 +215,7 @@ def check_strict_imports(
     When *reject_cached_siblings* is true, also reject sibling names already bound
     to host modules, because ``sys.modules`` takes precedence over ``sys.path``.
     """
+    allowed = strict_allowed_packages()
     root = entry.resolve().parent
     pending = [entry.resolve()]
     seen: set[Path] = set()
@@ -239,7 +277,7 @@ def check_strict_imports(
                     continue
                 if head in sys.stdlib_module_names:
                     continue
-                if head in STRICT_ALLOWED_PACKAGES:
+                if head in allowed:
                     external.add(head)
                     continue
                 violations.append(f"{where}:{node.lineno}: import {head}")

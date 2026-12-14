@@ -40,6 +40,15 @@ RUN python3.11 -m venv /opt/robocode-strict \
     && /opt/robocode-strict/bin/pip install --no-cache-dir \
         numpy==1.26.4 scipy==1.14.0
 
+# Optional extra packages for a variant image (empty by default). The variant
+# robocode-strict-blackbox-torch adds CPU PyTorch (docker/build_strict_blackbox.sh
+# --torch); runs that use it also allow `torch` in the policy imports
+# (approach.strict_extra_packages).
+ARG STRICT_EXTRA_PIP=""
+RUN if [ -n "${STRICT_EXTRA_PIP}" ]; then \
+        /opt/robocode-strict/bin/pip install --no-cache-dir ${STRICT_EXTRA_PIP}; \
+    fi
+
 # Remove installer and base-image Python packages after the numerical wheels
 # are installed. An agent can add any readable package directory to sys.path.
 RUN /opt/robocode-strict/bin/python -m pip uninstall -y pip setuptools \

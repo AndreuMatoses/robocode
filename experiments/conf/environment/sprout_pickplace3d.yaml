@@ -1,0 +1,7 @@
+# Humanoid (Fauna Sprout) version of a TidyBot task: a cube to a goal region on a low table.
+# The robot model is not distributed: see third-party/kindergarden/docs/sprout.md.
+# The robot runs at 50 Hz, so runs set a larger step limit (for example
+# max_steps=3000, 60 s of robot time).
+_target_: robocode.environments.kinder_geom3d_env.KinderGeom3DEnv
+env_id: kinder/SproutPickPlace3D-o1-v0
+scene_bg: false

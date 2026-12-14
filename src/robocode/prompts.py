@@ -194,12 +194,21 @@ _STRICT_BB_NOTE = (
     " No environment, simulator, robotics, or geometry libraries are installed "
     "either."
 )
-_STRICT_BB_IMPORT_RULE = (
-    "\n\n`approach.py` may import only "
-    f"{strict_allowlist_description()}. The frozen program is scored on the host, "
-    "and every import reachable from `approach.py` is checked against that list "
-    "first; any other import fails the run before scoring starts."
-)
+
+
+def _strict_bb_import_rule() -> str:
+    """The import rule of a strict run, built when the prompt is built.
+
+    A function, not a constant: the allowlist can be extended per run (see
+    ``strict_blackbox.set_strict_extra_packages``).
+    """
+    return (
+        "\n\n`approach.py` may import only "
+        f"{strict_allowlist_description()}. The frozen program is scored on the "
+        "host, and every import reachable from `approach.py` is checked against "
+        "that list first; any other import fails the run before scoring starts."
+    )
+
 
 # Obs-model-specific slots: a fixed-length vector (default) or a variable-count
 # ObjectCentricState. The vector conversion helper is host-backed and withheld under
@@ -276,7 +285,7 @@ def blackbox_interaction_spec(
         helpers=_STRICT_BB_HELPERS if strict else _BB_PRIMITIVES_HELPER,
         obs_conversion=obs_conversion,
         set_state_note=set_state_note,
-        import_rule=_STRICT_BB_IMPORT_RULE if strict else "",
+        import_rule=_strict_bb_import_rule() if strict else "",
     )
 
 

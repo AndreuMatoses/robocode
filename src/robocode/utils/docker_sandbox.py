@@ -80,8 +80,8 @@ from robocode.utils.sandbox import (
 )
 from robocode.utils.sandbox_types import RUN_DIR_LABEL
 from robocode.utils.strict_blackbox import (
-    STRICT_BLACKBOX_IMAGE,
     STRICT_BLACKBOX_PYTHON,
+    strict_blackbox_image,
 )
 from robocode.utils.telemetry import container_launch
 
@@ -728,7 +728,9 @@ async def run_agent_in_docker_sandbox(
                 (config.sandbox_dir / "env_spaces.json").read_text(encoding="utf-8")
             )
             env_server_port = int(metadata["port"])
-        docker_image = STRICT_BLACKBOX_IMAGE if strict_blackbox else config.docker_image
+        docker_image = (
+            strict_blackbox_image() if strict_blackbox else config.docker_image
+        )
         docker_python = container_python(strict_blackbox)
         mcp_python = docker_python
         docker_cmd = _docker_run_prefix(
