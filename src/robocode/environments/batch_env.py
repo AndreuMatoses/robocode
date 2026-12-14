@@ -93,6 +93,18 @@ def supports_batch(env: Any) -> bool:
     return True
 
 
+# Contact buffer size per world of the batches this process makes (None: the KinDER
+# default, max(256, 2 x the contacts of the settled scene)). Too small a buffer
+# makes a whole batch fail with "nconmax overflow"; a larger one does not change the
+# physics. run_experiment.py sets it from batch_env.nconmax.
+_CONTACT_BUFFER: dict[str, int | None] = {"nconmax": None}
+
+
+def set_contact_buffer(nconmax: int | None) -> None:
+    """Set the contact buffer size per world of later batches (None: default)."""
+    _CONTACT_BUFFER["nconmax"] = None if nconmax is None else int(nconmax)
+
+
 def make_batch_env(
     env: Any,
     num_worlds: int,
@@ -131,6 +143,8 @@ def make_batch_env(
         kwargs["physics_timestep"] = float(physics_timestep)
     if device is not None:
         kwargs["device"] = device
+    if _CONTACT_BUFFER["nconmax"] is not None:
+        kwargs["nconmax"] = _CONTACT_BUFFER["nconmax"]
     return kinder.make_batch(env_id, int(num_worlds), **kwargs)
 
 

@@ -32,6 +32,10 @@ batch_env:
   # Physics time step of the batches, in seconds. null: the batch default of the
   # robot (TidyBot 0.002 s; the CPU environment uses 0.0005 s).
   physics_timestep: null
+  # Evaluation: contact buffer size per world. null: the KinDER default,
+  # max(256, 2 x the contacts of the settled scene). A buffer that is too small
+  # makes a whole batch fail ("nconmax overflow"); a larger one keeps the physics.
+  nconmax: null
   # Limits of the agent's batches.
   max_worlds: 1024
   max_open_batches: 2

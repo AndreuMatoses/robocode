@@ -563,6 +563,11 @@ def _main(cfg: DictConfig) -> float:
     # GPU batch evaluation of the frozen program (see robocode.utils.batch_eval).
     batch_cfg = cfg.get("batch_env")
     batch_eval = bool(batch_cfg is not None and batch_cfg.get("eval", False))
+    if batch_cfg is not None and batch_cfg.get("nconmax") is not None:
+        # pylint: disable-next=import-outside-toplevel
+        from robocode.environments.batch_env import set_contact_buffer
+
+        set_contact_buffer(int(batch_cfg.nconmax))
     if batch_eval:
         if approach.per_instance or not hasattr(approach, "new_generated_instance"):
             raise ValueError(

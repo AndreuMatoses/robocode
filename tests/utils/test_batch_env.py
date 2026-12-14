@@ -586,3 +586,24 @@ def test_run_batch_eval_policies_shares_batches(
     assert all(r["solved"] for rs in out.values() for r in rs)
     assert [r["batch_seed"] for r in out["approach_2.py"]] == [11, 11, 13]
     json.dumps(out)
+
+
+def test_contact_buffer_setting_reaches_make_batch(monkeypatch) -> None:
+    """set_contact_buffer passes nconmax to kinder.make_batch; None keeps the default."""
+    kinder = pytest.importorskip("kinder")
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.environments import batch_env
+
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        kinder, "make_batch", lambda env_id, n, **kw: seen.append(kw) or object()
+    )
+    monkeypatch.setattr(batch_env, "batch_env_id", lambda env, count=None: "x")
+    try:
+        batch_env.make_batch_env(object(), 2, horizon=10)
+        batch_env.set_contact_buffer(512)
+        batch_env.make_batch_env(object(), 2, horizon=10)
+    finally:
+        batch_env.set_contact_buffer(None)
+    assert "nconmax" not in seen[0]
+    assert seen[1]["nconmax"] == 512
