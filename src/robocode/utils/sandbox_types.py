@@ -13,6 +13,10 @@ CONTAINER_BACKENDS = ("docker", "apptainer", "local")
 # Sandbox-relative directory holding prompt text the CLI reads from disk instead of
 # argv. Gitignored in the sandbox repo so it does not show up in the agent's diffs.
 AGENT_PROMPT_DIR = ".agent_prompts"
+# Docker label on each agent container: the run's output directory (the parent of
+# its sandbox). The env server watchdog stops the run's containers by this label
+# when the server dies (see robocode.utils.env_server.stop_run_containers).
+RUN_DIR_LABEL = "robocode.run_dir"
 
 
 def resolve_container_backend(container_backend: str | None, use_docker: bool) -> str:

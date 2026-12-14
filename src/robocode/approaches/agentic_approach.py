@@ -115,7 +115,12 @@ class AgenticApproach(GeneratedProgramApproach):
             raise RuntimeError(f"Agent failed to generate an approach: {result.error}")
 
     def _load_first_policy(self) -> None:
-        """Load the first policy file that exists in the sandbox."""
+        """Load the first policy file that exists in the sandbox and loads.
+
+        With several policy files, a file that does not load (for example one that
+        fails the strict import check) is skipped here: the evaluation scores it 0
+        and the other files normally. With one policy file, its load error is raised.
+        """
         available = self.available_policy_files()
         if not available:
             raise FileNotFoundError(
@@ -124,7 +129,16 @@ class AgenticApproach(GeneratedProgramApproach):
         missing = sorted(set(self.policy_files) - set(available))
         if missing:
             logger.warning("Missing policy files: %s", ", ".join(missing))
-        self.select_policy(available[0])
+        if len(self.policy_files) == 1:
+            self.select_policy(available[0])
+            return
+        for name in available:
+            try:
+                self.select_policy(name)
+                return
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Policy file %s does not load; it scores 0", name)
+        logger.error("No policy file of %s loads", self._sandbox_dir)
 
     def _prepare_continuation(self, sandbox_dir: Path) -> str:
         """Copy the earlier sandbox here; return the first message to the agent."""

@@ -1116,3 +1116,16 @@ def test_source_filter_removes_withheld_bytecode(tmp_path: Path) -> None:
     assert not list(destination.rglob("__pycache__"))
     assert not (destination / "robocode" / hidden.name).exists()
     assert (destination / "robocode/approaches/base_approach.py").exists()
+
+
+def test_docker_run_prefix_labels_the_run_dir(tmp_path: Path) -> None:
+    """Each agent container carries its run directory, for the env server watchdog."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils.sandbox_types import RUN_DIR_LABEL
+
+    sandbox = tmp_path / "run" / "sandbox"
+    cmd = _docker_run_prefix(
+        "c", "img", sandbox, tmp_path / "src", tmp_path / "kg", None, [], []
+    )
+    label = cmd[cmd.index("--label") + 1]
+    assert label == f"{RUN_DIR_LABEL}={(tmp_path / 'run').resolve()}"

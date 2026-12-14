@@ -740,3 +740,39 @@ def test_log_agent_op_records_only_dispatched_ops(
     assert [e["kind"] for e in events] == ["reset", "episode_end", "set_state"]
     assert events[0]["seed"] == 3 and events[0]["options"] == {"object_count": 2}
     assert events[1]["num_steps"] == 2
+
+
+def test_stop_run_containers_removes_the_labelled_containers(
+    tmp_path, monkeypatch
+) -> None:
+    """The watchdog helper finds the run's containers by label and removes them."""
+    # pylint: disable-next=import-outside-toplevel
+    import subprocess as sp
+
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils import env_server
+
+    calls = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        out = "abc123\ndef456\n" if cmd[:2] == ["docker", "ps"] else ""
+        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(env_server.subprocess, "run", fake_run)
+    assert env_server.stop_run_containers(tmp_path) == 2
+    label = f"label={env_server.RUN_DIR_LABEL}={tmp_path.resolve()}"
+    assert calls[0] == ["docker", "ps", "-q", "--filter", label]
+    assert calls[1] == ["docker", "rm", "-f", "abc123", "def456"]
+
+
+def test_stop_run_containers_without_docker(tmp_path, monkeypatch) -> None:
+    """No Docker on the host: nothing to stop, and no error."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils import env_server
+
+    def no_docker(*_args, **_kwargs):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(env_server.subprocess, "run", no_docker)
+    assert env_server.stop_run_containers(tmp_path) == 0

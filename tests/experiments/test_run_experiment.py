@@ -456,3 +456,46 @@ def test_evaluate_policy_files_scores_each_file(tmp_path: Path) -> None:
     assert results["solve_rate"] == pytest.approx(1 / 3)
     assert results["best_policy_solve_rate"] == 1.0
     assert results["eval_complete"] is False
+
+
+def test_policy_file_that_does_not_load_scores_0(tmp_path: Path) -> None:
+    """A file that does not load scores 0; the run still loads and scores the rest."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.approaches.agentic_approach import AgenticApproach
+
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils.backends import DEFAULT_BACKEND_CFG
+
+    env = _IncrementEnv()
+    sandbox = tmp_path / "run" / "sandbox"
+    sandbox.mkdir(parents=True)
+    # The first file does not load, so the run must not stop at the first file.
+    (sandbox / "approach_1.py").write_text("this is not python\n")
+    (sandbox / "approach_2.py").write_text(_GOOD_POLICY)
+    approach = AgenticApproach(
+        action_space=env.action_space,
+        observation_space=env.observation_space,
+        seed=0,
+        primitives={},
+        backend=DEFAULT_BACKEND_CFG,
+        output_dir=str(tmp_path / "out"),
+        load_dir=str(tmp_path / "run"),
+        num_policies=2,
+    )
+    approach.train()  # loads approach_2.py
+    cfg = OmegaConf.create(
+        {
+            "eval_timeout": 5,
+            "max_steps": 10,
+            "render_videos": False,
+            "determinism_check_num_episodes": 0,
+        }
+    )
+    results = run_experiment._evaluate_policy_files(  # pylint: disable=protected-access
+        env, approach, cfg, [1, 2], None, False, None, tmp_path / "out"
+    )
+    policies = {p["policy_file"]: p for p in results["policies"]}
+    assert policies["approach_1.py"]["solve_rate"] == 0.0
+    assert "load_error" in policies["approach_1.py"]
+    assert policies["approach_2.py"]["solve_rate"] == 1.0
+    assert results["solve_rate"] == pytest.approx(0.5)

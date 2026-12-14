@@ -361,10 +361,20 @@ def _combined_policy_episodes(
     It needs the GPU batch evaluation, policy worker processes, and programs that
     a worker can load (no primitives); otherwise each file is evaluated alone.
     """
-    available = approach.available_policy_files()
-    if not batch_eval or len(available) < 2:
+    if not batch_eval or len(approach.available_policy_files()) < 2:
         return None
     if batch_cfg.get("policy_workers") == 0:
+        return None
+    # Only files that load can share a batch; the others score 0 in
+    # _evaluate_policy_files, which reports their load error.
+    available = []
+    for name in approach.available_policy_files():
+        try:
+            approach.select_policy(name)
+        except Exception:  # pylint: disable=broad-exception-caught
+            continue
+        available.append(name)
+    if len(available) < 2:
         return None
     approach.select_policy(available[0])
     spec = approach.generated_program_spec()

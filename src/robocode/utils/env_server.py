@@ -74,6 +74,7 @@ import numpy as np
 from gymnasium.spaces import Box, Space
 from relational_structs.spaces import ObjectCentricStateSpace
 
+from robocode.utils.sandbox_types import RUN_DIR_LABEL
 from robocode.utils.telemetry import SINK_FILENAME, host_launch_env
 
 logger = logging.getLogger(__name__)
@@ -350,6 +351,35 @@ def _describe_exit(code: int | None) -> str:
     return f"exited with code {code}"
 
 
+def stop_run_containers(run_dir: Path) -> int:
+    """Stop the Docker agent containers of the run in *run_dir*; return how many.
+
+    The containers carry the label ``RUN_DIR_LABEL=<run_dir>`` (see
+    ``docker_sandbox._docker_run_prefix``). Without Docker, or without such
+    containers, this does nothing.
+    """
+    label = f"label={RUN_DIR_LABEL}={Path(run_dir).resolve()}"
+    try:
+        found = subprocess.run(
+            ["docker", "ps", "-q", "--filter", label],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    ids = found.stdout.split()
+    if ids:
+        subprocess.run(
+            ["docker", "rm", "-f", *ids],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    return len(ids)
+
+
 @contextmanager
 def env_server_running(
     env_cfg_json: str,
@@ -455,6 +485,18 @@ def env_server_running(
             logger.error(
                 "env server %s during the run; see %s", _describe_exit(code), log_path
             )
+            # The interrupt alone is not enough: during a session the main thread
+            # runs inside asyncio.run, whose SIGINT handler only cancels the task,
+            # and the task reads the agent's output stream without awaiting. So the
+            # session went on until the agent stopped by itself. Stopping the
+            # agent's container ends the stream, and then the session.
+            try:
+                stopped = stop_run_containers(parent)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Could not stop the agent containers of %s", parent)
+            else:
+                if stopped:
+                    logger.error("Stopped %d agent container(s) of this run", stopped)
             _thread.interrupt_main()
 
         threading.Thread(

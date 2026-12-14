@@ -78,6 +78,7 @@ from robocode.utils.sandbox import (
     _stream_result_to_sandbox_result,
     agent_stdin,
 )
+from robocode.utils.sandbox_types import RUN_DIR_LABEL
 from robocode.utils.strict_blackbox import (
     STRICT_BLACKBOX_IMAGE,
     STRICT_BLACKBOX_PYTHON,
@@ -351,6 +352,9 @@ def _docker_run_prefix(
         "-i",
         "--name",
         container_name,
+        # Lets the env server watchdog stop this run's agent when the server dies.
+        "--label",
+        f"{RUN_DIR_LABEL}={Path(sandbox_dir).resolve().parent}",
         "--cap-add=NET_ADMIN",
         "--cap-add=NET_RAW",
         *(env_args or []),
