@@ -1,0 +1,27 @@
+# Phase 4 of the diversity study (stopped on 2026-12-15, before it ran):
+# a K=7 run and single runs with seeds 222 and 24 for each of the 8 scenarios.
+# <env config> <label> <k> <budget> <seed> [hydra override ...]
+sweepsimple3d_generalized sweepsimple-diverse7 7 50 42
+sweepsimple3d_generalized sweepsimple-single 1 15 222
+sweepsimple3d_generalized sweepsimple-single 1 15 24
+sortclutteredblocks3d_generalized sortcluttered-diverse7 7 50 42
+sortclutteredblocks3d_generalized sortcluttered-single 1 15 222
+sortclutteredblocks3d_generalized sortcluttered-single 1 15 24
+constrainedcupboard3d_generalized cupboard-diverse7 7 50 42
+constrainedcupboard3d_generalized cupboard-single 1 15 222
+constrainedcupboard3d_generalized cupboard-single 1 15 24
+dynamicshelf3d_generalized dynshelf-diverse7 7 50 42
+dynamicshelf3d_generalized dynshelf-single 1 15 222
+dynamicshelf3d_generalized dynshelf-single 1 15 24
+balancebeam3d balancebeam-diverse7 7 50 42
+balancebeam3d balancebeam-single 1 15 222
+balancebeam3d balancebeam-single 1 15 24
+rearrange3d rearrange-diverse7 7 50 42
+rearrange3d rearrange-single 1 15 222
+rearrange3d rearrange-single 1 15 24
+sweepintodrawer3d sweepdrawer-diverse7 7 50 42
+sweepintodrawer3d sweepdrawer-single 1 15 222
+sweepintodrawer3d sweepdrawer-single 1 15 24
+dynamo3d_generalized dynamo-diverse7 7 50 42
+dynamo3d_generalized dynamo-single 1 15 222
+dynamo3d_generalized dynamo-single 1 15 24
