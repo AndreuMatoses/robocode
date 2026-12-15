@@ -776,3 +776,40 @@ def test_stop_run_containers_without_docker(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(env_server.subprocess, "run", no_docker)
     assert env_server.stop_run_containers(tmp_path) == 0
+
+
+def test_batch_default_horizon_is_the_step_limit_of_a_fixed_count_task(
+    monkeypatch,
+) -> None:
+    """Without a horizon, a fixed-count task's batch runs for the run's max_steps."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.environments import batch_env
+    from robocode.utils import env_server_runtime as rt
+
+    seen: list = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_make(_env, _n, **kwargs):
+        seen.append(kwargs["horizon"])
+        raise _Stop
+
+    monkeypatch.setattr(batch_env, "make_batch_env", fake_make)
+    limits = {"max_worlds": 8, "max_open_batches": 2, "max_steps": 3000}
+    for request, expected in (
+        ({"num_worlds": 2}, 3000),
+        ({"num_worlds": 2, "horizon": 50}, 50),
+    ):
+        with pytest.raises(_Stop):
+            rt._BatchSession(limits).make(
+                object(), request
+            )  # pylint: disable=protected-access
+        assert seen[-1] == expected
+    with pytest.raises(_Stop):
+        rt._BatchSession(
+            {"max_worlds": 8, "max_open_batches": 2}
+        ).make(  # pylint: disable=protected-access
+            object(), {"num_worlds": 2}
+        )
+    assert seen[-1] is None

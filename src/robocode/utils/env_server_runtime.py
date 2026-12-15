@@ -182,6 +182,9 @@ class _BatchSession:
         if object_count is None and hasattr(env, "design_counts"):
             object_count = env.design_counts[0]
         horizon = request.get("horizon")
+        if horizon is None and object_count is None and self.limits.get("max_steps"):
+            # A fixed-count task: default to the step limit of the evaluation.
+            horizon = int(self.limits["max_steps"])
         seed = request.get("seed")
         self.close()
         with _OPEN_BATCHES_LOCK:

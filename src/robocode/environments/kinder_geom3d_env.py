@@ -38,6 +38,7 @@ class KinderGeom3DEnv(BaseEnv[NDArray[Any], NDArray[Any]]):
         self,
         env_id: str,
         scene_bg: str | bool | None = None,
+        renderer: str | None = None,
         bilevel_env_name: str | None = None,
         bilevel_env_model_kwargs: dict[str, Any] | None = None,
     ) -> None:
@@ -52,6 +53,11 @@ class KinderGeom3DEnv(BaseEnv[NDArray[Any], NDArray[Any]]):
         make_kwargs: dict[str, Any] = {}
         if scene_bg is not None:
             make_kwargs["scene_bg"] = scene_bg
+        # renderer selects the renderer of the Sprout (humanoid) envs: "classic"
+        # is the MuJoCo renderer of the other envs; their default, Filament, needs
+        # Python 3.12 (collections.abc.Buffer). Only forwarded when set.
+        if renderer is not None:
+            make_kwargs["renderer"] = renderer
         self._kinder_env = _unwrap_to_kinder(kinder.make(env_id, **make_kwargs))
         self.observation_space = self._kinder_env.observation_space
         self.action_space = self._kinder_env.action_space

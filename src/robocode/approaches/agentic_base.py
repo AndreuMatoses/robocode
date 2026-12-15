@@ -151,6 +151,10 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 )
         # GPU batch environments for the agent's test scripts (env server only).
         self._batch_limits = batch_limits(batch_env)
+        if self._batch_limits is not None and max_steps is not None:
+            # The default horizon of the agent's batches of a fixed-count task: the
+            # step limit of the evaluation (variable-count tasks use their own).
+            self._batch_limits["max_steps"] = int(max_steps)
         self._batch_gpu_eval = bool(batch_env is not None and batch_env.get("eval"))
         self._batch_example_count: int | None = None
         if self._batch_limits is not None:
