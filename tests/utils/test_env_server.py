@@ -784,7 +784,8 @@ def test_batch_default_horizon_is_the_step_limit_of_a_fixed_count_task(
     """Without a horizon, a fixed-count task's batch runs for the run's max_steps."""
     # pylint: disable-next=import-outside-toplevel
     from robocode.environments import batch_env
-    from robocode.utils import env_server_runtime as rt
+
+    session = env_server_runtime._BatchSession  # pylint: disable=protected-access
 
     seen: list = []
 
@@ -802,14 +803,10 @@ def test_batch_default_horizon_is_the_step_limit_of_a_fixed_count_task(
         ({"num_worlds": 2, "horizon": 50}, 50),
     ):
         with pytest.raises(_Stop):
-            rt._BatchSession(limits).make(
-                object(), request
-            )  # pylint: disable=protected-access
+            session(limits).make(object(), request)
         assert seen[-1] == expected
     with pytest.raises(_Stop):
-        rt._BatchSession(
-            {"max_worlds": 8, "max_open_batches": 2}
-        ).make(  # pylint: disable=protected-access
+        session({"max_worlds": 8, "max_open_batches": 2}).make(
             object(), {"num_worlds": 2}
         )
     assert seen[-1] is None
