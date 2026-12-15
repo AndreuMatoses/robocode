@@ -81,6 +81,7 @@ from robocode.utils.sandbox import (
 from robocode.utils.sandbox_types import RUN_DIR_LABEL
 from robocode.utils.strict_blackbox import (
     STRICT_BLACKBOX_PYTHON,
+    agent_gpu_enabled,
     strict_blackbox_image,
 )
 from robocode.utils.telemetry import container_launch
@@ -357,6 +358,8 @@ def _docker_run_prefix(
         f"{RUN_DIR_LABEL}={Path(sandbox_dir).resolve().parent}",
         "--cap-add=NET_ADMIN",
         "--cap-add=NET_RAW",
+        # Optional: the host GPUs, for an agent that trains on the GPU (agent_gpu).
+        *(["--gpus", "all"] if agent_gpu_enabled() else []),
         *(env_args or []),
     ]
     if map_host_gateway:

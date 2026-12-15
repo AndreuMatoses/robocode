@@ -14,9 +14,12 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 - `uv sync --all-extras --no-extra libero`, then the packages that `uv sync`
   removes: `uv pip install 'pyarrow<18'` (trace tables), and for runs that allow
   PyTorch in the policy, CPU PyTorch on the host:
-  `uv pip install torch==2.5.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu`.
-- Docker images: `bash docker/build_strict_blackbox.sh` and, for PyTorch runs,
-  `bash docker/build_strict_blackbox.sh --torch`.
+  `uv pip install torch==2.7.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu`.
+- Docker images: `bash docker/build_strict_blackbox.sh`; for PyTorch runs,
+  `--torch` (CPU PyTorch in the sandbox) or `--torch-cuda` (CUDA PyTorch, for
+  `agent_gpu=true`). Both variants use PyTorch 2.7.1, the same version as the host.
+- `agent_gpu=true` needs the NVIDIA container toolkit (`docker info` lists the
+  `nvidia` runtime).
 - The host firewall must let the containers reach the host env server (a ufw rule
   for `docker0`).
 - `~/.config/robocode/eval_seed` (the private eval seed; never print it or give it
@@ -54,6 +57,17 @@ nohup $S/run_queue.sh $S/jobs/phase4_k7.txt 3 300 &
 # 2. Post-processing and full evaluations, scenario by scenario.
 nohup $S/driver.sh $S/jobs/phase4_k7.txt > outputs/study_state/phase4_k7.driver 2>&1 &
 ```
+
+PyTorch runs (for example the humanoid tasks) add overrides to the job line:
+
+```
+sprout_shelf3d sprout-shelf-single 1 50 42 strict_extra_packages=[torch] strict_image=robocode-strict-blackbox-torch max_steps=3000
+sprout_shelf3d sprout-shelf-single 1 50 42 strict_extra_packages=[torch] strict_image=robocode-strict-blackbox-torch-cuda agent_gpu=true max_steps=3000
+```
+
+The second line gives the agent the GPU for its own training. The prompt then
+says that the evaluation runs `approach.py` on the CPU. The agent's training
+shares the GPU memory with the env servers, so run fewer such jobs at a time.
 
 A job line holds the arguments of `run_agent.sh`:
 `<env config> <label> <k> <budget> <seed> [hydra override ...]`. Labels are

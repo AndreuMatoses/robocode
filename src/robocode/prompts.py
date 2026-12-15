@@ -32,7 +32,10 @@ from robocode.mcp import (
     mcp_tool_descriptions,
 )
 from robocode.utils.backends import CLAUDE_PROMPT_SUFFIX, OPENCODE_PROMPT_SUFFIX
-from robocode.utils.strict_blackbox import strict_allowlist_description
+from robocode.utils.strict_blackbox import (
+    agent_gpu_enabled,
+    strict_allowlist_description,
+)
 
 # ---------------------------------------------------------------------------
 # System prompt fragments (shared by AgenticApproach and AgenticCDLApproach)
@@ -202,12 +205,19 @@ def _strict_bb_import_rule() -> str:
     A function, not a constant: the allowlist can be extended per run (see
     ``strict_blackbox.set_strict_extra_packages``).
     """
-    return (
+    rule = (
         "\n\n`approach.py` may import only "
         f"{strict_allowlist_description()}. The frozen program is scored on the "
         "host, and every import reachable from `approach.py` is checked against "
         "that list first; any other import fails the run before scoring starts."
     )
+    if agent_gpu_enabled():
+        rule += (
+            " A CUDA GPU is available in this sandbox for your own computations, "
+            "for example training. The evaluation runs `approach.py` on the CPU, "
+            "so it must not need a GPU."
+        )
+    return rule
 
 
 # Obs-model-specific slots: a fixed-length vector (default) or a variable-count

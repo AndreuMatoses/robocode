@@ -76,6 +76,27 @@ def strict_blackbox_image() -> str:
     return os.environ.get(_IMAGE_ENV) or STRICT_BLACKBOX_IMAGE
 
 
+_AGENT_GPU_ENV = "ROBOCODE_AGENT_GPU"
+
+
+def set_agent_gpu(enabled: bool) -> None:
+    """Give the agent container the host GPUs (``docker run --gpus all``).
+
+    For training on the GPU in the sandbox, for example with the CUDA image
+    robocode-strict-blackbox-torch-cuda. The evaluation still runs the policy on
+    the CPU, and the prompt says so.
+    """
+    if enabled:
+        os.environ[_AGENT_GPU_ENV] = "1"
+    else:
+        os.environ.pop(_AGENT_GPU_ENV, None)
+
+
+def agent_gpu_enabled() -> bool:
+    """Whether the agent container of this run gets the GPUs."""
+    return os.environ.get(_AGENT_GPU_ENV) == "1"
+
+
 class StrictImportError(ValueError):
     """A strict-blackbox program imports something outside its allowlist."""
 

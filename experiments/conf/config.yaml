@@ -29,6 +29,11 @@ record_approach_history: false
 # evaluation.
 strict_extra_packages: []
 strict_image: null
+# Give the agent container the host GPUs (docker run --gpus all), for training
+# on the GPU in the sandbox; use it with a CUDA image such as
+# robocode-strict-blackbox-torch-cuda. The evaluation still runs the policy on
+# the CPU, and the prompt tells the agent so.
+agent_gpu: false
 # GPU batch environments (MuJoCo Warp, kinder.make_batch) for the dynamic3d tasks
 # of the TidyBot and the Sprout. See third-party/kindergarden/docs/batch_envs.md.
 batch_env:

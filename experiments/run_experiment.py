@@ -508,12 +508,14 @@ def _main(cfg: DictConfig) -> float:
     # agent image that installs them (empty and null keep the defaults).
     # pylint: disable-next=import-outside-toplevel
     from robocode.utils.strict_blackbox import (
+        set_agent_gpu,
         set_strict_extra_packages,
         set_strict_image,
     )
 
     set_strict_extra_packages(list(cfg.get("strict_extra_packages") or []))
     set_strict_image(cfg.get("strict_image"))
+    set_agent_gpu(bool(cfg.get("agent_gpu", False)))
 
     env = hydra.utils.instantiate(cfg.environment)
 

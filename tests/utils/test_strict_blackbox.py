@@ -560,3 +560,21 @@ def test_strict_image_override(monkeypatch) -> None:
     finally:
         sb.set_strict_image(None)
     assert sb.strict_blackbox_image() == sb.STRICT_BLACKBOX_IMAGE
+
+
+def test_prompt_states_the_gpu_only_with_agent_gpu(monkeypatch) -> None:
+    """With agent_gpu, the import rule says the GPU is for the sandbox only."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils import strict_blackbox as sb
+
+    monkeypatch.delenv("ROBOCODE_AGENT_GPU", raising=False)
+    rule = prompts._strict_bb_import_rule()  # pylint: disable=protected-access
+    assert "GPU" not in rule
+    sb.set_agent_gpu(True)
+    try:
+        rule = prompts._strict_bb_import_rule()  # pylint: disable=protected-access
+        assert "A CUDA GPU is available in this sandbox" in rule
+        assert "runs `approach.py` on the CPU" in rule
+    finally:
+        sb.set_agent_gpu(False)
+    assert not sb.agent_gpu_enabled()

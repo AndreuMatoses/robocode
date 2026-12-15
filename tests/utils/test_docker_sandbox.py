@@ -1129,3 +1129,21 @@ def test_docker_run_prefix_labels_the_run_dir(tmp_path: Path) -> None:
     )
     label = cmd[cmd.index("--label") + 1]
     assert label == f"{RUN_DIR_LABEL}={(tmp_path / 'run').resolve()}"
+
+
+def test_docker_run_prefix_gives_the_gpus_only_with_agent_gpu(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """agent_gpu adds --gpus all; the default run gets no GPU."""
+    # pylint: disable-next=import-outside-toplevel
+    from robocode.utils.strict_blackbox import set_agent_gpu
+
+    monkeypatch.delenv("ROBOCODE_AGENT_GPU", raising=False)
+    args = ("c", "img", tmp_path / "run" / "sandbox", tmp_path / "s", tmp_path / "k")
+    assert "--gpus" not in _docker_run_prefix(*args, None, [], [])
+    set_agent_gpu(True)
+    try:
+        cmd = _docker_run_prefix(*args, None, [], [])
+        assert cmd[cmd.index("--gpus") + 1] == "all"
+    finally:
+        set_agent_gpu(False)
