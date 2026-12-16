@@ -494,9 +494,10 @@ def run_tables(
     if sessions:
         note_file = cfg.approach.get("continue_note_file")
         notes.append(
-            f"Continued {len(sessions)} time(s) in a new session with a budget of its "
-            f"own and a neutral note ({note_file}). previous_sessions/ in the archive "
-            "has the earlier sessions; agent_cost_usd counts all sessions."
+            f"Continued {len(sessions)} time(s) in a new session with the rest of "
+            f"its budget and a neutral note ({note_file})."
+            " previous_sessions/ in the archive has the earlier sessions;"
+            " agent_cost_usd counts all sessions."
         )
     if _other_evals(run_dir):
         names = ", ".join(p.name.split("-fulleval_")[1] for p in _other_evals(run_dir))
