@@ -37,6 +37,7 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | --- | --- |
 | `run_agent.sh` | One agent run, a preliminary evaluation (10 episodes), per-commit videos |
 | `scheduler.py` | All stages of the job files (agent, evaluation, traces, upload), admitted on measured memory; replaces `run_queue.sh`, `driver.sh` and `eval_queue.sh` |
+| `finish_run.py` | Completes a run whose session ended but whose preliminary evaluation crashed, for example because a scratch file of the agent (`timeit.py`) hides a standard module; `scheduler.py` calls it |
 | `run_queue.sh` | Run the agent jobs of a job file, a few at a time |
 | `driver.sh` | Post-process a job file's runs scenario by scenario, run their full evaluations |
 | `post_runs.sh` | Register runs, record their traces, make grid videos, queue evaluations |

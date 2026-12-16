@@ -19,7 +19,8 @@ they can be tuned while it runs.
 Jobs run in sessions of their own. They go on when the scheduler stops, and a new
 scheduler finds them again (``sched/state.json``). A job that ends without its result
 is run again: an agent run from the start (its folder moves to ``outputs/crashed/``),
-the other stages as they are.
+the other stages as they are. If only the preliminary evaluation of an agent run
+crashed, ``finish_run.py`` completes the run from its saved session.
 
 Files in ``$STUDY_STATE`` (``outputs/study_state``): ``status.txt`` (each minute),
 ``sched/events.log`` (starts, ends, restarts, alerts), ``sched/usage.csv`` (the
@@ -341,6 +342,22 @@ def crash_reason(run: Run) -> str:
     return "unknown"
 
 
+def session_ended(run: Run) -> bool:
+    """The agent session of this run ended, so its policies are complete."""
+    try:
+        text = (OUTPUTS / f"{run.name}.log").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    return "Training complete; starting" in text
+
+
+def run_args(run: Run) -> list[str]:
+    """The arguments of ``full_eval.sh`` and ``finish_run.py``."""
+    return [run.name, run.env, str(run.k), run.seed, *run.args[5:]]
+
+
 def rate_limited(run: Run) -> bool:
     """The harness of this run sleeps until a usage limit resets."""
     try:
@@ -561,6 +578,14 @@ class Scheduler:
         if alive:
             return
         reason = crash_reason(run) if results is None else f"no session (cost {cost})"
+        if results is None and session_ended(run) and not run.attempts.get("finish"):
+            self.event(f"CRASH evaluation of agent run {run.name}: {reason}")
+            started = run.started
+            run.attempts["finish"] = 1
+            run.attempts["agent"] -= 1  # not a new session
+            self.start(run, [PYTHON, str(SCRIPTS / "finish_run.py"), *run_args(run)])
+            run.started = started
+            return
         if run.boot != self.boot:
             reason = "the computer restarted"
             run.attempts["agent"] -= 1
