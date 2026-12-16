@@ -1,0 +1,970 @@
+"""Run the phases of the study: agent runs, evaluations, traces and uploads.
+
+    tmux new-session -d -s study \
+        ".venv/bin/python experiments/study_scripts/scheduler.py jobs/phase_a.txt ..."
+
+Each run of the job files goes through these stages:
+
+    agent   run_agent.sh (agent session, preliminary evaluation, commit videos)
+    eval    full_eval.sh (starts when the agent run has its results.json)
+    traces  post_runs.sh (registry, traces, grid videos), then motion.py
+    upload  hf_dataset.py build and upload, one run for each batch (m2-<run folder>)
+
+Host memory is the limit, so new work is admitted on measured memory. The scheduler
+measures the memory of each job (its processes, plus its agent container) and keeps
+a reserve for the growth of the jobs that are below their expected size. The limits
+are in ``sched/limits.json``; the scheduler reads the file again in each cycle, so
+they can be tuned while it runs.
+
+Jobs run in sessions of their own. They go on when the scheduler stops, and a new
+scheduler finds them again (``sched/state.json``). A job that ends without its result
+is run again: an agent run from the start (its folder moves to ``outputs/crashed/``),
+the other stages as they are.
+
+Files in ``$STUDY_STATE`` (``outputs/study_state``): ``status.txt`` (each minute),
+``sched/events.log`` (starts, ends, restarts, alerts), ``sched/usage.csv`` (the
+memory of each job), ``sched/logs/`` (the output of each job).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+SCRIPTS = Path(__file__).resolve().parent
+REPO = SCRIPTS.parents[1]
+OUTPUTS = REPO / "outputs"
+STATE = Path(os.environ.get("STUDY_STATE", OUTPUTS / "study_state"))
+SCHED = STATE / "sched"
+LOGS = SCHED / "logs"
+CRASHED = OUTPUTS / "crashed"
+TRACES = OUTPUTS / "strategy_traces_local"
+BATCHES = OUTPUTS / "hf_dataset"
+PYTHON = str(REPO / ".venv" / "bin" / "python")
+HF = ["uv", "run", "--no-sync", "--with", "huggingface_hub", "python"]
+HF += [str(SCRIPTS / "hf_dataset.py")]
+
+TICK_S = 20
+STAGES = ("agent", "eval", "traces", "upload")
+NUM_TRACES = 10
+
+# Earlier mean wall times of an agent run, in hours (K -> h), for the first ETAs.
+PRIOR_HOURS = {1: 3.2, 3: 4.3, 5: 5.2, 10: 5.6}
+
+DEFAULT_LIMITS: dict[str, Any] = {
+    "pause": False,  # true: start no new agent runs
+    "max_agents": 8,
+    "agent_gb": 8.0,  # expected peak of one agent run (its processes + container)
+    "floor_gb": 8.0,  # free memory to keep after all reserves
+    "agent_gap_s": 240,  # time between two starts of agent runs
+    "min_gpu_free_mb": 12000,  # free GPU memory to start an agent run
+    "max_evals": 2,
+    "eval_gb": 8.0,
+    "max_eval_cpu_pressure": 20.0,  # /proc/pressure/cpu "some avg60", percent
+    "max_traces": 1,
+    "traces_gb": 10.0,
+    "trace_jobs": 6,
+    "upload_gb": 3.0,
+    "evict_gb": 2.5,  # below this, stop the newest evaluation or trace job
+    "max_attempts": 3,
+    "cost_alert_usd": 30.0,  # alert when the mean cost of a run is above this
+}
+
+
+@dataclass
+class Run:
+    """One line of a job file, and its progress."""
+
+    phase: str
+    args: list[str]
+    stage: str = "agent"  # the stage it waits for or runs; "done" or "failed"
+    pid: int | None = None  # the leader of the session of the running job
+    start_ticks: int | None = None
+    boot: str | None = None
+    started: float | None = None
+    agent_pid: int | None = None  # run_agent.sh while the evaluation already runs
+    agent_ticks: int | None = None
+    agent_boot: str | None = None
+    attempts: dict[str, int] = field(default_factory=dict)
+    seconds: dict[str, float] = field(default_factory=dict)
+    agent_s: float | None = None  # start of the agent run to its results.json
+    cost: float | None = None
+    solve_rate: float | None = None
+    note: str = ""
+
+    @property
+    def env(self) -> str:
+        """The environment config."""
+        return self.args[0]
+
+    @property
+    def label(self) -> str:
+        """The run label, ``<scenario>-single`` or ``<scenario>-diverse<K>``."""
+        return self.args[1]
+
+    @property
+    def k(self) -> int:
+        """The number of policies."""
+        return int(self.args[2])
+
+    @property
+    def seed(self) -> str:
+        """The replicate seed."""
+        return self.args[4]
+
+    @property
+    def name(self) -> str:
+        """The run folder."""
+        return f"{self.label}-opus55-r{self.seed}"
+
+    @property
+    def scenario(self) -> str:
+        """The scenario label of ``scenarios.txt``."""
+        return re.sub(r"-(single|diverse\d+[a-z]*)$", "", self.label)
+
+    @property
+    def method(self) -> str:
+        """The method name of the registry."""
+        if self.k == 1:
+            return "opus55"
+        return "opus55-div" + self.label.rsplit("-diverse", 1)[1]
+
+    @property
+    def folder(self) -> Path:
+        """The output folder of the agent run."""
+        return OUTPUTS / self.name
+
+
+# --- measurements --------------------------------------------------------------
+
+
+def boot_id() -> str:
+    """The id of this boot (a PID of an earlier boot means nothing)."""
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def host_free_gb() -> float:
+    """MemAvailable."""
+    for line in open("/proc/meminfo", encoding="ascii"):
+        if line.startswith("MemAvailable"):
+            return int(line.split()[1]) / 2**20
+    raise RuntimeError("no MemAvailable")
+
+
+def gpu_free_mb() -> int:
+    """The free memory of the first GPU (0 if nvidia-smi fails)."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+        return int(out.split()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 0
+
+
+def cpu_pressure() -> float:
+    """The share of the last minute in which some task waited for a CPU (percent)."""
+    found = re.search(
+        r"some .*?avg60=([\d.]+)", Path("/proc/pressure/cpu").read_text("ascii")
+    )
+    return float(found.group(1)) if found else 0.0
+
+
+def _stat(pid: int) -> tuple[int, int, str] | None:
+    """(session, start time in ticks, state) of a process."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rest = text.rsplit(")", 1)[1].split()
+    return int(rest[3]), int(rest[19]), rest[0]
+
+
+def session_memory() -> dict[int, float]:
+    """The memory (PSS, in GB) of the processes of this user, for each session."""
+    total: dict[int, float] = defaultdict(float)
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        stat = _stat(int(entry))
+        if stat is None:
+            continue
+        try:
+            with open(f"/proc/{entry}/smaps_rollup", encoding="ascii") as rollup:
+                for line in rollup:
+                    if line.startswith("Pss:"):
+                        total[stat[0]] += int(line.split()[1]) / 2**20
+                        break
+        except OSError:
+            continue
+    return total
+
+
+def container_memory() -> dict[str, float]:
+    """The memory (in GB, without the file cache) of the agent container of each run
+    folder."""
+    out: dict[str, float] = {}
+    try:
+        listing = subprocess.run(
+            ["docker", "ps", "--no-trunc", "--filter", "label=robocode.run_dir"]
+            + ["--format", '{{.ID}} {{.Label "robocode.run_dir"}}'],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in listing.splitlines():
+        cid, run_dir = line.split(" ", 1)
+        group = Path(f"/sys/fs/cgroup/system.slice/docker-{cid}.scope")
+        try:
+            stat = dict(
+                row.split()
+                for row in (group / "memory.stat").read_text("ascii").splitlines()
+            )
+        except (OSError, ValueError):
+            continue
+        used = int(stat.get("anon", 0)) + int(stat.get("shmem", 0))
+        out[Path(run_dir).name] = out.get(Path(run_dir).name, 0) + used / 2**30
+    return out
+
+
+# --- results of the stages -----------------------------------------------------
+
+
+def read_json(path: Path) -> Any:
+    """The JSON value of *path*, or None if it is missing or not complete."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def scenario_row(scenario: str) -> tuple[str, str]:
+    """(registry name, trace count) of a scenario in ``scenarios.txt``."""
+    for line in (SCRIPTS / "scenarios.txt").read_text("utf-8").splitlines():
+        parts = line.split(":")
+        if not line.startswith("#") and parts[0] == scenario:
+            return parts[2], parts[3]
+    raise SystemExit(f"scenarios.txt has no row for {scenario}")
+
+
+def eval_problem(run: Run) -> str | None:
+    """Why the full evaluation is not complete, or None."""
+    results = read_json(OUTPUTS / f"{run.name}-fulleval" / "results.json")
+    if results is None:
+        return "no results.json"
+    policies = results.get("policies", [results])
+    if len(policies) != run.k:
+        return f"{len(policies)} of {run.k} policies"
+    for pol in policies:
+        want = pol.get("num_eval_tasks") or results.get("num_eval_tasks") or 100
+        if len(pol.get("per_episode", [])) != want:
+            name = pol.get("policy_file", "approach.py")
+            return (
+                f"{name}: "
+                + ("missing" if pol.get("missing") else pol.get("load_error", "short"))[
+                    :200
+                ]
+            )
+    return None
+
+
+def trace_folders(run: Run) -> dict[int, list[Path]]:
+    """The finished trace folders of each policy (1..K) at its last commit."""
+    short, count = scenario_row(run.scenario)
+    suffix = "" if count == "none" else f"_count{count}"
+    out: dict[int, list[Path]] = {}
+    for index in range(1, run.k + 1):
+        method = run.method if run.k == 1 else f"{run.method}-p{index}"
+        commits = sorted(
+            (TRACES / method / short / f"seed{run.seed}").glob("commit*"),
+            key=lambda p: int(re.sub(r"\D", "", p.name) or -1),
+        )
+        found = (
+            [commits[-1] / f"inst{i}{suffix}" for i in range(NUM_TRACES)]
+            if commits
+            else []
+        )
+        out[index] = [p for p in found if (p / "meta.json").exists()]
+    return out
+
+
+def traces_problem(run: Run) -> str | None:
+    """Which traces or motion files are missing, or None."""
+    missing = []
+    for index, folders in trace_folders(run).items():
+        motion = sum((p / "motion.npz").exists() for p in folders)
+        if len(folders) < NUM_TRACES or motion < NUM_TRACES:
+            missing.append(f"p{index}: {len(folders)} traces, {motion} motion")
+    return "; ".join(missing) or None
+
+
+def crash_reason(run: Run) -> str:
+    """The likely reason why an agent run ended without a result (from its logs)."""
+    text = ""
+    for path in (OUTPUTS / f"{run.name}.log", run.folder / "env_server.log"):
+        try:
+            text += path.read_text(encoding="utf-8", errors="replace")[-200_000:]
+        except OSError:
+            pass
+    for pattern in (
+        r"env server [^\n;]*during the run",
+        r"env server (?:exited|did not)[^\n;]*",
+        r"[^\n]*out of memory[^\n]*",
+        r"[^\n]*Killed[^\n]*",
+        r"\n\w*(?:Error|Exception|Exit)\b[^\n]*",
+    ):
+        found = re.findall(pattern, text, flags=re.IGNORECASE)
+        if found:
+            line = re.sub(r"\d{6,}", "#", found[-1].strip())  # no seeds in the log
+            return line[:200]
+    return "unknown"
+
+
+def rate_limited(run: Run) -> bool:
+    """The harness of this run sleeps until a usage limit resets."""
+    try:
+        text = (OUTPUTS / f"{run.name}.log").read_text(
+            encoding="utf-8", errors="replace"
+        )[-400_000:]
+    except OSError:
+        return False
+    return text.rfind("Rate-limited (") > text.rfind("Woke up after rate-limit")
+
+
+# --- scheduler -----------------------------------------------------------------
+
+
+class Scheduler:
+    """The state of all runs, and one cycle of work (:meth:`tick`)."""
+
+    def __init__(self, job_files: list[Path]) -> None:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.limits = dict(DEFAULT_LIMITS)
+        self.boot = boot_id()
+        self.runs: dict[str, Run] = {}
+        self.last_agent_start = 0.0
+        self.last_status = 0.0
+        self.usage: dict[str, float] = {}
+        self.history: list[tuple[float, int]] = []
+        self.announced: set[str] = set()
+        self.crashes: list[float] = []
+        self.eval_wait: dict[str, float] = {}
+        self.load_state()
+        for path in job_files:
+            self.add_jobs(path)
+        self.save_state()
+
+    # state
+
+    def load_state(self) -> None:
+        """Read ``state.json`` of an earlier scheduler."""
+        state = read_json(SCHED / "state.json")
+        if state:
+            self.runs = {name: Run(**row) for name, row in state["runs"].items()}
+            self.announced = set(state["announced"])
+            self.last_agent_start = state["last_agent_start"]
+
+    def save_state(self) -> None:
+        """Write ``state.json`` in one step."""
+        tmp = SCHED / "state.json.tmp"
+        rows = {name: asdict(run) for name, run in self.runs.items()}
+        tmp.write_text(
+            json.dumps(
+                {
+                    "runs": rows,
+                    "announced": sorted(self.announced),
+                    "last_agent_start": self.last_agent_start,
+                },
+                indent=1,
+            )
+        )
+        tmp.replace(SCHED / "state.json")
+
+    def add_jobs(self, path: Path) -> None:
+        """Add the runs of a job file that the state does not have yet."""
+        for line in path.read_text().splitlines():
+            args = line.split()
+            if not args or args[0].startswith("#"):
+                continue
+            run = Run(phase=path.stem, args=args)
+            scenario_row(run.scenario)
+            if run.name in self.runs:
+                continue
+            if run.folder.exists():
+                raise SystemExit(f"{run.folder} exists, and the state has no such run")
+            self.runs[run.name] = run
+
+    def read_limits(self) -> None:
+        """Read ``limits.json`` (made with the defaults when it is missing)."""
+        path = SCHED / "limits.json"
+        if not path.exists():
+            path.write_text(json.dumps(DEFAULT_LIMITS, indent=2) + "\n")
+        found = read_json(path)
+        if found is None:
+            return  # an edit in progress: keep the last values
+        new = {**DEFAULT_LIMITS, **found}
+        if new != self.limits:
+            changed = {k: v for k, v in new.items() if self.limits.get(k) != v}
+            self.event(f"LIMITS {changed}")
+            self.limits = new
+
+    def event(self, text: str) -> None:
+        """Write one line to ``events.log`` and to the terminal."""
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}"
+        print(line, flush=True)
+        with open(SCHED / "events.log", "a", encoding="utf-8") as log:
+            log.write(line + "\n")
+
+    # processes
+
+    def alive(self, pid: int | None, ticks: int | None, boot: str | None) -> bool:
+        """The session leader *pid* still runs (and is the same process)."""
+        if pid is None or boot != self.boot:
+            return False
+        try:  # reap it if it is a child of this scheduler
+            os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            pass
+        stat = _stat(pid)
+        return stat is not None and stat[1] == ticks and stat[2] != "Z"
+
+    def start(
+        self, run: Run, command: list[str], env: dict[str, str] | None = None
+    ) -> None:
+        """Start the job of the current stage of *run* in a session of its own."""
+        stage = run.stage
+        run.attempts[stage] = run.attempts.get(stage, 0) + 1
+        log = LOGS / f"{run.name}.{stage}.log"
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(f"--- {time.strftime('%F %T')} attempt {run.attempts[stage]}\n")
+            out.flush()
+            # pylint: disable-next=consider-using-with
+            proc = subprocess.Popen(
+                command,
+                cwd=REPO,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env={**os.environ, **(env or {})},
+            )
+        run.pid, run.boot, run.started = proc.pid, self.boot, time.time()
+        stat = _stat(proc.pid)
+        run.start_ticks = stat[1] if stat else None
+        if stage != "agent":
+            # If memory runs out, the kernel stops these jobs before agent runs.
+            try:
+                Path(f"/proc/{proc.pid}/oom_score_adj").write_text("700")
+            except OSError:
+                pass
+        self.event(
+            f"START {stage} {run.name} (attempt {run.attempts[stage]}, "
+            f"host free {host_free_gb():.1f} GB, gpu free {gpu_free_mb()} MB)"
+        )
+        self.save_state()
+
+    def stop(self, run: Run) -> None:
+        """Stop the job of *run* that this scheduler started (its whole session)."""
+        if run.pid is None or not self.alive(run.pid, run.start_ticks, run.boot):
+            return
+        members = [
+            int(entry)
+            for entry in os.listdir("/proc")
+            if entry.isdigit() and (_stat(int(entry)) or (0,))[0] == run.pid
+        ]
+        for pid in members:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    # stages
+
+    def running(self, stage: str) -> list[Run]:
+        """The runs with a running job of *stage*."""
+        return [r for r in self.runs.values() if r.stage == stage and r.pid]
+
+    def waiting(self, stage: str) -> list[Run]:
+        """The runs that wait for a job of *stage*, in the order of the job files.
+
+        Runs that were started before (a restart) come first.
+        """
+        found = [r for r in self.runs.values() if r.stage == stage and not r.pid]
+        return sorted(found, key=lambda r: 0 if r.attempts.get(stage) else 1)
+
+    def end_stage(self, run: Run, next_stage: str) -> None:
+        """Go to *next_stage* after the job of the current stage succeeded."""
+        took = time.time() - (run.started or time.time())
+        run.seconds[run.stage] = took
+        self.event(f"DONE {run.stage} {run.name} ({took / 60:.0f} min)")
+        run.stage, run.pid, run.start_ticks, run.started = next_stage, None, None, None
+
+    def retry(self, run: Run, problem: str) -> None:
+        """A job ended without its result: run it again, or give up."""
+        stage = run.stage
+        run.pid, run.start_ticks, run.started = None, None, None
+        if run.attempts.get(stage, 0) >= int(self.limits["max_attempts"]):
+            run.note = f"{stage}: {problem}"
+            run.stage = "failed"
+            self.event(f"ALERT {run.name} failed in {stage}: {problem}")
+        else:
+            self.event(f"RESTART {stage} {run.name}: {problem}")
+
+    def check_agent(self, run: Run) -> None:
+        """An agent run: its results.json ends the stage; its videos can go on."""
+        results = read_json(run.folder / "results.json")
+        alive = self.alive(run.pid, run.start_ticks, run.boot)
+        cost = (results or {}).get("agent_cost_usd")
+        if results is not None and cost is not None and cost >= 0.5:
+            run.cost = cost
+            run.agent_s = time.time() - (run.started or time.time())
+            if alive:
+                run.agent_pid, run.agent_ticks = run.pid, run.start_ticks
+                run.agent_boot = run.boot
+            self.event(
+                f"RESULT {run.name}: cost ${cost:.2f}, preliminary solve rate "
+                f"{results.get('solve_rate')}, resumes "
+                f"{results.get('gen_subagent_resumes')}, rate-limit waits "
+                f"{results.get('gen_rate_limit_retries')}"
+            )
+            if results.get("gen_interrupted_background_tasks"):
+                self.event(
+                    f"WARNING {run.name}: the session ended with "
+                    f"{results['gen_interrupted_background_tasks']} stopped tasks"
+                )
+            if results.get("gen_api_error_hit"):
+                self.event(f"ALERT {run.name}: the session ended with an API error")
+            self.end_stage(run, "eval")
+            self.check_costs()
+            return
+        if alive:
+            return
+        reason = crash_reason(run) if results is None else f"no session (cost {cost})"
+        if run.boot != self.boot:
+            reason = "the computer restarted"
+            run.attempts["agent"] -= 1
+        moved = self.move_aside(run)
+        self.crashes.append(time.time())
+        self.event(f"CRASH agent {run.name}: {reason} (moved to {moved})")
+        self.retry(run, reason)
+
+    def move_aside(self, run: Run) -> str:
+        """Move the folder and the logs of a crashed agent run away."""
+        n = 1
+        while (CRASHED / f"{run.name}.{n}").exists():
+            n += 1
+        target = CRASHED / f"{run.name}.{n}"
+        target.mkdir(parents=True)
+        for name in (run.name, f"{run.name}.log", f"{run.name}-history.log"):
+            if (OUTPUTS / name).exists():
+                shutil.move(str(OUTPUTS / name), str(target / name))
+        return str(target.relative_to(REPO))
+
+    def check_jobs(self) -> None:
+        """Look at each running job, and at the results of the jobs that ended."""
+        for run in self.running("agent"):
+            self.check_agent(run)
+        for run in self.running("eval"):
+            if self.alive(run.pid, run.start_ticks, run.boot):
+                continue
+            problem = eval_problem(run)
+            if problem is None:
+                results = read_json(OUTPUTS / f"{run.name}-fulleval" / "results.json")
+                run.solve_rate = results.get("solve_rate")
+                self.end_stage(run, "traces")
+            elif "results.json" in problem:
+                self.retry(run, problem)
+            else:  # a policy file that is missing or does not load: no retry helps
+                run.attempts["eval"] = int(self.limits["max_attempts"])
+                self.retry(run, problem)
+        for run in self.running("traces"):
+            if not self.alive(run.pid, run.start_ticks, run.boot):
+                problem = traces_problem(run)
+                if problem is None:
+                    self.end_stage(run, "upload")
+                else:
+                    self.retry(run, problem)
+        for run in self.running("upload"):
+            if not self.alive(run.pid, run.start_ticks, run.boot):
+                if (LOGS / f"{run.name}.uploaded").exists():
+                    self.end_stage(run, "done")
+                    run.note = ""
+                else:
+                    self.retry(run, "the build or the upload failed (see its log)")
+        for run in self.runs.values():
+            if run.agent_pid and not self.alive(
+                run.agent_pid, run.agent_ticks, run.agent_boot
+            ):
+                run.agent_pid = run.agent_ticks = None
+
+    def check_costs(self) -> None:
+        """Alert once when the mean cost of a run is much above the plan."""
+        costs = [r.cost for r in self.runs.values() if r.cost]
+        mean = sum(costs) / len(costs)
+        if (
+            len(costs) >= 5
+            and mean > float(self.limits["cost_alert_usd"])
+            and "cost" not in self.announced
+        ):
+            self.announced.add("cost")
+            self.event(f"ALERT mean cost of {len(costs)} runs is ${mean:.2f}")
+
+    def announce(self) -> None:
+        """Report finished scenarios and phases once."""
+        groups: dict[str, list[Run]] = defaultdict(list)
+        for run in self.runs.values():
+            groups[f"{run.phase}/{run.scenario}"].append(run)
+            groups[run.phase].append(run)
+        for key, runs in groups.items():
+            if key in self.announced or any(
+                r.stage not in ("done", "failed") for r in runs
+            ):
+                continue
+            self.announced.add(key)
+            failed = [r.name for r in runs if r.stage == "failed"]
+            kind = "SCENARIO_DONE" if "/" in key else "PHASE_DONE"
+            self.event(f"{kind} {key}: {len(runs)} runs, failed: {failed or 'none'}")
+
+    # admission
+
+    def spare_gb(self, free: float) -> float:
+        """Free memory after the floor and the growth reserve of the running jobs."""
+        reserve = float(self.limits["floor_gb"])
+        for stage, key in (
+            ("agent", "agent_gb"),
+            ("eval", "eval_gb"),
+            ("traces", "traces_gb"),
+            ("upload", "upload_gb"),
+        ):
+            for run in self.running(stage):
+                used = self.usage.get(run.name, 0.0)
+                reserve += max(0.0, float(self.limits[key]) - used)
+        return free - reserve
+
+    def start_jobs(self, free: float, gpu: int, pressure: float) -> None:
+        """Start the jobs that the limits permit, the late stages first."""
+        lim = self.limits
+        spare = self.spare_gb(free)
+        if not self.running("upload") and spare >= lim["upload_gb"]:
+            for run in self.waiting("upload"):
+                if run.agent_pid:
+                    continue  # its commit videos are not finished
+                self.start_upload(run)
+                spare -= lim["upload_gb"]
+                break
+        if (
+            len(self.running("traces")) < lim["max_traces"]
+            and spare >= lim["traces_gb"]
+        ):
+            for run in self.waiting("traces")[:1]:
+                self.start_traces(run)
+                spare -= lim["traces_gb"]
+        for run in self.waiting("eval"):
+            if len(self.running("eval")) >= lim["max_evals"]:
+                break
+            since = self.eval_wait.setdefault(run.name, time.time())
+            # The policy-time limit of an episode is wall-clock time, so a busy CPU
+            # can cost a slow policy its episodes. Wait for a quieter CPU.
+            if pressure > lim["max_eval_cpu_pressure"] and time.time() - since < 3600:
+                break
+            if spare < lim["eval_gb"] or gpu < 6000:
+                break
+            self.eval_wait.pop(run.name, None)
+            command = [str(SCRIPTS / "full_eval.sh"), run.name, run.env]
+            self.start(run, [*command, str(run.k), run.seed, *run.args[5:]])
+            spare -= lim["eval_gb"]
+        waiting = self.waiting("agent")
+        if (
+            not waiting
+            or lim["pause"]
+            or len(self.running("agent")) >= lim["max_agents"]
+            or time.time() - self.last_agent_start < lim["agent_gap_s"]
+            or spare < lim["agent_gb"]
+            or gpu < lim["min_gpu_free_mb"]
+            or any(rate_limited(r) for r in self.running("agent"))
+        ):
+            return
+        recent = [t for t in self.crashes if time.time() - t < 3600]
+        if len(recent) >= 3:
+            if "crashes" not in self.announced:
+                self.announced.add("crashes")
+                self.event("ALERT 3 crashes in one hour: no new agent runs for a while")
+            return
+        self.announced.discard("crashes")
+        self.last_agent_start = time.time()
+        # The scheduler has checked the memory, so the guards of run_agent.sh are off.
+        self.start(
+            waiting[0],
+            [str(SCRIPTS / "run_agent.sh"), *waiting[0].args],
+            {"MIN_HOST_FREE_GB": "0", "MIN_GPU_FREE_MB": "0"},
+        )
+
+    def start_traces(self, run: Run) -> None:
+        """Register the run, record its traces and write the motion files."""
+        short, count = scenario_row(run.scenario)
+        item = f"{run.name}:{run.method}:{run.k}:{run.seed}"
+        pattern = " ".join(
+            f"outputs/strategy_traces_local/{m}/{short}/seed{run.seed}/commit*/inst*"
+            for m in (
+                [run.method]
+                if run.k == 1
+                else [f"{run.method}-p{i}" for i in range(1, run.k + 1)]
+            )
+        )
+        script = (
+            f"{SCRIPTS}/post_runs.sh {run.env} {short} {count} {item}; "
+            f"{PYTHON} -m experiments.strategy_traces.motion $(ls -d {pattern})"
+        )
+        self.start(
+            run,
+            ["bash", "-c", script],
+            {
+                "EVALQ": str(SCHED / "unused.evalq"),  # full_eval.sh ran already
+                "TRACE_JOBS": str(self.limits["trace_jobs"]),
+            },
+        )
+
+    def start_upload(self, run: Run) -> None:
+        """Build the batch of the run and upload it."""
+        batch = f"m2-{run.name}"
+        shutil.rmtree(BATCHES / batch, ignore_errors=True)  # of a failed attempt
+        hf = " ".join(HF)
+        mark = LOGS / f"{run.name}.uploaded"
+        script = (
+            f"set -e; {hf} build --batch {batch} --runs {run.name}; "
+            f"{hf} upload --batch {batch}; touch {mark}"
+        )
+        self.start(run, ["bash", "-c", script])
+
+    def protect_memory(self, free: float) -> None:
+        """Stop the newest job that can run again when memory is almost gone."""
+        if free >= float(self.limits["evict_gb"]):
+            return
+        jobs = [r for s in ("traces", "eval") for r in self.running(s)]
+        self.event(f"LOW MEMORY host free {free:.1f} GB, {len(jobs)} jobs can stop")
+        if jobs:
+            run = max(jobs, key=lambda r: r.started or 0)
+            self.stop(run)
+            run.attempts[run.stage] -= 1
+            self.event(f"EVICT {run.stage} {run.name}")
+            run.pid = run.start_ticks = run.started = None
+
+    # reports
+
+    def measure(self, free: float, gpu: int, pressure: float) -> None:
+        """Measure the memory of each job and log it."""
+        sessions, containers = session_memory(), container_memory()
+        self.usage = {}
+        path = SCHED / "usage.csv"
+        new = not path.exists()
+        with open(path, "a", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            if new:
+                writer.writerow(
+                    ["time", "run", "stage", "age_min", "host_gb", "container_gb"]
+                )
+            now = time.strftime("%F %T")
+            writer.writerow([now, "TOTAL", f"gpu_free={gpu}", pressure, f"{free:.2f}"])
+            for run in self.runs.values():
+                if not run.pid and not run.agent_pid:
+                    continue
+                host = sessions.get(run.pid or -1, 0.0)
+                inside = containers.get(run.name, 0.0) if run.stage == "agent" else 0.0
+                self.usage[run.name] = host + inside
+                age = (time.time() - (run.started or time.time())) / 60
+                writer.writerow(
+                    [now, run.name, run.stage, f"{age:.0f}", f"{host:.2f}"]
+                    + [f"{inside:.2f}"]
+                )
+
+    def mean_hours(self, k: int) -> float:
+        """The expected time of an agent run: the earlier mean (with the weight of
+        two runs) and the runs of this study with a similar K."""
+        points = sorted(PRIOR_HOURS.items())
+        prior = points[-1][1]
+        for (k0, h0), (k1, h1) in zip(points, points[1:]):
+            if k0 <= k <= k1:
+                prior = h0 + (h1 - h0) * (k - k0) / (k1 - k0)
+                break
+        done = [
+            r.agent_s / 3600
+            for r in self.runs.values()
+            if r.agent_s and abs(r.k - k) <= (0 if k == 1 else 1)
+        ]
+        return (2 * prior + sum(done)) / (2 + len(done))
+
+    def eta(self, slots: int) -> dict[str, float]:
+        """The expected end of each phase (seconds from now): the waiting agent runs
+        go to *slots* parallel places in order, then each needs its later stages."""
+        tails = [
+            sum(r.seconds.get(s, 0) for s in STAGES[1:])
+            for r in self.runs.values()
+            if r.stage == "done"
+        ]
+        tail = sum(tails) / len(tails) if tails else 3600.0
+        ends: dict[str, float] = defaultdict(float)
+        places = []
+        for run in self.running("agent"):
+            age = time.time() - (run.started or time.time())
+            left = max(0.15 * age, self.mean_hours(run.k) * 3600 - age, 600)
+            places.append(left)
+            ends[run.phase] = max(ends[run.phase], left + tail)
+        places += [0.0] * max(0, slots - len(places))
+        for run in self.waiting("agent"):
+            places.sort()
+            places[0] += self.mean_hours(run.k) * 3600
+            ends[run.phase] = max(ends[run.phase], places[0] + tail)
+        for run in self.runs.values():
+            if run.stage in STAGES[1:]:
+                ends[run.phase] = max(ends[run.phase], tail)
+        return ends
+
+    def write_status(self, free: float, gpu: int, pressure: float) -> None:
+        """Write ``status.txt``."""
+        now = time.time()
+        self.history.append((now, len(self.running("agent"))))
+        self.history = [(t, n) for t, n in self.history if now - t < 3 * 3600]
+        mean = sum(n for _, n in self.history) / len(self.history)
+        slots = max(1, round(max(mean, len(self.running("agent")))))
+        ends = self.eta(slots)
+        lines = [
+            f"{time.strftime('%F %T')}  host free {free:.1f} GB (spare "
+            f"{self.spare_gb(free):.1f})  gpu free {gpu / 1024:.0f} GB  "
+            f"load {os.getloadavg()[0]:.0f}  cpu pressure {pressure:.0f}%"
+        ]
+        limited = [r.name for r in self.running("agent") if rate_limited(r)]
+        if limited:
+            lines.append(f"USAGE LIMIT: {len(limited)} runs wait for the reset")
+        if self.limits["pause"]:
+            lines.append("PAUSED (limits.json): no new agent runs")
+        for phase in dict.fromkeys(r.phase for r in self.runs.values()):
+            runs = [r for r in self.runs.values() if r.phase == phase]
+            count = Counter(
+                r.stage + ("" if r.pid or r.stage in ("done", "failed") else " (waits)")
+                for r in runs
+            )
+            costs = [r.cost for r in runs if r.cost]
+            lines.append(
+                f"{phase}: {count['done']}/{len(runs)} done; "
+                + ", ".join(f"{n} {s}" for s, n in count.items() if s != "done")
+            )
+            if costs:
+                lines.append(f"  mean cost ${sum(costs) / len(costs):.2f}")
+            if phase in ends:
+                when = time.strftime("%a %F %H:%M", time.localtime(now + ends[phase]))
+                lines.append(
+                    f"  ETA {when} (in {ends[phase] / 3600:.0f} h, {slots} agent "
+                    "runs at a time)"
+                )
+        lines.append("")
+        lines.append(f"{'run':40} {'state':18} {'elapsed':>8} {'GB':>5}  result")
+        order = {"running": 0, "waits": 1}
+
+        def state(run: Run) -> str:
+            if run.stage in ("done", "failed"):
+                return run.stage
+            return f"{run.stage} {'running' if run.pid else 'waits'}"
+
+        started = [
+            r
+            for r in self.runs.values()
+            if r.attempts.get("agent") or r.stage != "agent"
+        ]
+        for run in sorted(
+            started, key=lambda r: (order.get(state(r).split()[-1], 2), r.phase)
+        ):
+            elapsed = f"{(now - run.started) / 3600:.1f} h" if run.started else ""
+            if not elapsed and run.agent_s:
+                elapsed = f"({run.agent_s / 3600:.1f} h)"
+            used = f"{self.usage[run.name]:.1f}" if run.name in self.usage else ""
+            result = []
+            if run.cost:
+                result.append(f"${run.cost:.2f}")
+            if run.solve_rate is not None:
+                result.append(f"solve rate {run.solve_rate:.2f}")
+            tries = run.attempts.get("agent", 0)
+            if tries > 1:
+                result.append(f"agent attempt {tries}")
+            if run.note:
+                result.append(run.note)
+            lines.append(
+                f"{run.name:40} {state(run):18} {elapsed:>8} {used:>5}  "
+                + ", ".join(result)
+            )
+        queued = [r.name for r in self.waiting("agent") if not r.attempts.get("agent")]
+        lines.append("")
+        lines.append(f"queued ({len(queued)}): {' '.join(queued[:12])}")
+        tmp = STATE / "status.txt.tmp"
+        tmp.write_text("\n".join(lines) + "\n")
+        tmp.replace(STATE / "status.txt")
+
+    def tick(self) -> bool:
+        """One cycle. Returns False when every run is done or failed."""
+        self.read_limits()
+        free, gpu, pressure = host_free_gb(), gpu_free_mb(), cpu_pressure()
+        self.protect_memory(free)
+        self.check_jobs()
+        self.measure(free, gpu, pressure)
+        self.start_jobs(host_free_gb(), gpu, pressure)
+        self.announce()
+        self.save_state()
+        if time.time() - self.last_status >= 55:
+            self.last_status = time.time()
+            self.write_status(free, gpu, pressure)
+        return any(r.stage not in ("done", "failed") for r in self.runs.values())
+
+
+def main() -> None:
+    """Run the scheduler until every run of the job files is done."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("jobs", nargs="+", type=Path, help="job files, in order")
+    args = parser.parse_args()
+    SCHED.mkdir(parents=True, exist_ok=True)
+    with open(SCHED / "lock", "w", encoding="ascii") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("another scheduler runs")
+        os.set_inheritable(lock.fileno(), False)
+        sched = Scheduler(args.jobs)
+        sched.event(f"SCHEDULER started, {len(sched.runs)} runs")
+        errors = 0
+        while True:
+            try:
+                if not sched.tick():
+                    break
+                errors = 0
+            except Exception:  # pylint: disable=broad-exception-caught
+                errors += 1
+                traceback.print_exc()
+                if errors in (1, 10):
+                    last = traceback.format_exc().strip().splitlines()[-1]
+                    sched.event(f"ALERT scheduler error ({errors}): {last}")
+            time.sleep(TICK_S)
+        sched.write_status(host_free_gb(), gpu_free_mb(), cpu_pressure())
+        sched.event("SCHEDULER finished: no work left")
+
+
+if __name__ == "__main__":
+    main()

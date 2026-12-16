@@ -10,6 +10,7 @@
 #   method: opus55 for single runs, opus55-div<K> for diverse runs (the registry
 #     makes K methods opus55-div<K>-p1 ... -pK).
 #   EVALQ (environment): the evaluation queue file (default: $STATE/evals.queue).
+#   TRACE_JOBS (environment): policies to record at the same time (default: 8).
 # Example:
 #   post_runs.sh scooppour3d_generalized scooppour3d 10 \
 #       scooppour-diverse5-opus55-r42:opus55-div5:5:42 \
@@ -44,7 +45,7 @@ EOF
   echo "$run $envcfg $k $seed" >> "$EVALQ"
 done
 nice -n 5 "$PY" -m experiments.strategy_traces.record "${patterns[@]}" \
-  --data $L --out $T --instances 0 1 2 3 4 5 6 7 8 9 "${countargs[@]}" --no-video --jobs 8 2>&1 \
+  --data $L --out $T --instances 0 1 2 3 4 5 6 7 8 9 "${countargs[@]}" --no-video --jobs "${TRACE_JOBS:-8}" 2>&1 \
   | grep -E "instance 0|Error|Traceback" | sed -E 's/\{.*solved.: ([A-Za-z]+).*-> /solved=\1 -> /'
 
 trace() { ls -d "$T/$1/$short/seed$2"/commit*/inst0$suffix 2>/dev/null | sort -V | tail -1; }
