@@ -16,8 +16,10 @@ m2-<folder>`, then `upload`; one upload at a time).
 2. Download 3 runs from the data set (`andreu-collabs/diverse-strategies-gentamp`):
    `opus55/tossing3d/seed42`, `opus55-div3/scooppour3d/seed42`,
    `opus55/sweepintodrawer3d/seed42`. Evaluate them again with `full_eval.sh` and
-   compare the solve rates with the `policies` table. Report the result to the user
-   and wait for an answer: the data set mixes results of two computers.
+   compare the solve rates with the `policies` table. Also record their traces
+   (see "Traces") and compare the first state of each `trace.npz` with the data set
+   (the start layout of instance k comes from `reset(seed=k)`). Report the result to
+   the user and wait for an answer: the data set mixes results of two computers.
 
 ## 2. A scheduler (your design)
 
