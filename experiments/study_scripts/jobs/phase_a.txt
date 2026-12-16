@@ -1,0 +1,77 @@
+# phase_a of the diversity study (planned 2026-12-16): ScoopPour3D, Tossing3D, SweepIntoDrawer3D.
+# For each scenario: the missing K = 2..10 at seed 42, single runs up to the 10
+# single seeds, and K = 2..10 at the repeat seeds 424 and 4422.
+# 69 runs.
+# <env config> <label> <k> <budget> <seed> [hydra override ...]
+# scooppour: 18 runs
+scooppour3d_generalized scooppour-diverse2 2 20 424
+scooppour3d_generalized scooppour-diverse3 3 30 424
+scooppour3d_generalized scooppour-diverse4 4 40 424
+scooppour3d_generalized scooppour-diverse5 5 50 424
+scooppour3d_generalized scooppour-diverse6 6 50 424
+scooppour3d_generalized scooppour-diverse7 7 50 424
+scooppour3d_generalized scooppour-diverse8 8 50 424
+scooppour3d_generalized scooppour-diverse9 9 50 424
+scooppour3d_generalized scooppour-diverse10 10 50 424
+scooppour3d_generalized scooppour-diverse2 2 20 4422
+scooppour3d_generalized scooppour-diverse3 3 30 4422
+scooppour3d_generalized scooppour-diverse4 4 40 4422
+scooppour3d_generalized scooppour-diverse5 5 50 4422
+scooppour3d_generalized scooppour-diverse6 6 50 4422
+scooppour3d_generalized scooppour-diverse7 7 50 4422
+scooppour3d_generalized scooppour-diverse8 8 50 4422
+scooppour3d_generalized scooppour-diverse9 9 50 4422
+scooppour3d_generalized scooppour-diverse10 10 50 4422
+# tossing: 22 runs
+tossing3d_generalized tossing-diverse2 2 20 42
+tossing3d_generalized tossing-diverse6 6 50 42
+tossing3d_generalized tossing-diverse8 8 50 42
+tossing3d_generalized tossing-diverse9 9 50 42
+tossing3d_generalized tossing-diverse2 2 20 424
+tossing3d_generalized tossing-diverse3 3 30 424
+tossing3d_generalized tossing-diverse4 4 40 424
+tossing3d_generalized tossing-diverse5 5 50 424
+tossing3d_generalized tossing-diverse6 6 50 424
+tossing3d_generalized tossing-diverse7 7 50 424
+tossing3d_generalized tossing-diverse8 8 50 424
+tossing3d_generalized tossing-diverse9 9 50 424
+tossing3d_generalized tossing-diverse10 10 50 424
+tossing3d_generalized tossing-diverse2 2 20 4422
+tossing3d_generalized tossing-diverse3 3 30 4422
+tossing3d_generalized tossing-diverse4 4 40 4422
+tossing3d_generalized tossing-diverse5 5 50 4422
+tossing3d_generalized tossing-diverse6 6 50 4422
+tossing3d_generalized tossing-diverse7 7 50 4422
+tossing3d_generalized tossing-diverse8 8 50 4422
+tossing3d_generalized tossing-diverse9 9 50 4422
+tossing3d_generalized tossing-diverse10 10 50 4422
+# sweepdrawer: 29 runs
+sweepintodrawer3d sweepdrawer-diverse2 2 20 42
+sweepintodrawer3d sweepdrawer-diverse4 4 40 42
+sweepintodrawer3d sweepdrawer-diverse6 6 50 42
+sweepintodrawer3d sweepdrawer-diverse7 7 50 42
+sweepintodrawer3d sweepdrawer-diverse8 8 50 42
+sweepintodrawer3d sweepdrawer-diverse9 9 50 42
+sweepintodrawer3d sweepdrawer-single 1 15 222
+sweepintodrawer3d sweepdrawer-single 1 15 24
+sweepintodrawer3d sweepdrawer-single 1 15 2424
+sweepintodrawer3d sweepdrawer-single 1 15 4224
+sweepintodrawer3d sweepdrawer-single 1 15 2244
+sweepintodrawer3d sweepdrawer-diverse2 2 20 424
+sweepintodrawer3d sweepdrawer-diverse3 3 30 424
+sweepintodrawer3d sweepdrawer-diverse4 4 40 424
+sweepintodrawer3d sweepdrawer-diverse5 5 50 424
+sweepintodrawer3d sweepdrawer-diverse6 6 50 424
+sweepintodrawer3d sweepdrawer-diverse7 7 50 424
+sweepintodrawer3d sweepdrawer-diverse8 8 50 424
+sweepintodrawer3d sweepdrawer-diverse9 9 50 424
+sweepintodrawer3d sweepdrawer-diverse10 10 50 424
+sweepintodrawer3d sweepdrawer-diverse2 2 20 4422
+sweepintodrawer3d sweepdrawer-diverse3 3 30 4422
+sweepintodrawer3d sweepdrawer-diverse4 4 40 4422
+sweepintodrawer3d sweepdrawer-diverse5 5 50 4422
+sweepintodrawer3d sweepdrawer-diverse6 6 50 4422
+sweepintodrawer3d sweepdrawer-diverse7 7 50 4422
+sweepintodrawer3d sweepdrawer-diverse8 8 50 4422
+sweepintodrawer3d sweepdrawer-diverse9 9 50 4422
+sweepintodrawer3d sweepdrawer-diverse10 10 50 4422

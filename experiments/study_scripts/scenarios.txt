@@ -4,11 +4,11 @@
 # design count, or none for a fixed-count task.
 scooppour:scooppour3d_generalized:scooppour3d:10
 tossing:tossing3d_generalized:tossing3d:1
-sweepsimple:sweepsimple3d_generalized:sweepsimple3d:1
+sweepsimple:sweepsimple3d_generalized:sweepsimple3d:5
 sortcluttered:sortclutteredblocks3d_generalized:sortclutteredblocks3d:4
-cupboard:constrainedcupboard3d_generalized:constrainedcupboard3d:1
-dynamo:dynamo3d_generalized:dynamo3d:1
-dynshelf:dynamicshelf3d_generalized:dynamicshelf3d:1
+cupboard:constrainedcupboard3d_generalized:constrainedcupboard3d:3
+dynamo:dynamo3d_generalized:dynamo3d:3
+dynshelf:dynamicshelf3d_generalized:dynamicshelf3d:2
 balancebeam:balancebeam3d:balancebeam3d:none
 rearrange:rearrange3d:rearrange3d:none
 sweepdrawer:sweepintodrawer3d:sweepintodrawer3d:none

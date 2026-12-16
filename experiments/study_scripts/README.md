@@ -46,6 +46,7 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `envserver_check.sh`, `memlog.sh` | Watch for crashed env servers and for memory |
 | `interrupted_sessions.py` | Find sessions that ended while background tasks ran |
 | `cpu_dt_check.py` | Run a registered policy on the CPU at a chosen physics timestep |
+| `hf_dataset.py` | Build a batch of runs for the Hugging Face data set, and upload it |
 | `patch_dynamic_os_import.py` | The verified harness patch of `__import__("os")` (used once, ScoopPour3D K=9) |
 
 ## A phase of runs
@@ -53,9 +54,9 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 ```bash
 S=experiments/study_scripts
 # 1. Agent runs, at most 3 at a time, 5 minutes apart, with memory guards.
-nohup $S/run_queue.sh $S/jobs/phase4_k7.txt 3 300 &
+nohup $S/run_queue.sh $S/jobs/phase_a.txt 3 300 &
 # 2. Post-processing and full evaluations, scenario by scenario.
-nohup $S/driver.sh $S/jobs/phase4_k7.txt > outputs/study_state/phase4_k7.driver 2>&1 &
+nohup $S/driver.sh $S/jobs/phase_a.txt > outputs/study_state/phase_a.driver 2>&1 &
 ```
 
 PyTorch runs (for example the humanoid tasks) add overrides to the job line:
@@ -79,6 +80,30 @@ example `'approach.diversity_qualifier="semantically different"'`.
 Conventions of the study: budget $15 for a single run and $10 x K (at most $50)
 for a diverse run; seed 42 for diverse runs; single-run seeds in this order:
 42, 424, 4422, 444, 4242, 222, 24, 2424, 4224, 2244.
+
+## The data set on Hugging Face
+
+The runs go to the private data set `andreu-collabs/diverse-strategies-gentamp`
+with `hf_dataset.py` (`hf auth login` first). After a phase is post-processed and
+evaluated:
+
+```bash
+H="uv run --no-sync --with huggingface_hub python experiments/study_scripts/hf_dataset.py"
+$H build --batch m2-2026-12-20   # the runs of the registry that are not on the Hub yet
+$H upload --batch m2-2026-12-20
+```
+
+- A batch name is `<computer>-<date>`: `m1` is the first computer, `m2` the new one.
+  Each batch writes table files of its own (`data/<table>/<batch>.parquet`), so the
+  computers never write over the files of each other.
+- `build` takes only runs with a complete full evaluation, and it writes to
+  `outputs/hf_dataset/<batch>/`. It removes the eval seed and the batch seeds that
+  come from it. Then it searches the batch for them and for the Claude token, and
+  it stops if it finds one. `upload` does the same check again.
+- The analysis project (`strategy_diversity`) downloads a pinned revision of the
+  data set; after an upload, tell it the new commit.
+- Special runs get a `note` in the `runs` table (`NOTES` in the script for a run
+  with a history that the files do not show).
 
 ## Lessons (read before a large phase)
 
