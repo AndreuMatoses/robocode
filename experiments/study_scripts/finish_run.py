@@ -114,20 +114,23 @@ def main() -> None:
     command += ["num_eval_tasks=10", "eval_timeout=60"]
     command += ["determinism_check_num_episodes=0", *args.overrides]
     command += [f"hydra.run.dir={work}"]
-    with open(work.with_suffix(".log"), "w", encoding="utf-8") as out:
-        code = subprocess.run(
-            command, cwd=REPO, stdout=out, stderr=subprocess.STDOUT, check=False
-        ).returncode
-    if code:
-        sys.exit(f"the preliminary evaluation failed (exit {code}): {work}.log")
+    if not (work / "results.json").exists():  # else from an earlier attempt
+        with open(work.with_suffix(".log"), "w", encoding="utf-8") as out:
+            code = subprocess.run(
+                command, cwd=REPO, stdout=out, stderr=subprocess.STDOUT, check=False
+            ).returncode
+        if code:
+            sys.exit(f"the preliminary evaluation failed (exit {code}): {work}.log")
 
+    replay = work / "stream_replay.jsonl"  # the parser writes a copy of its input
     with subprocess.Popen(
         ["cat", str(run_dir / "stream.jsonl")],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     ) as proc:
-        stream = ClaudeBackend(OmegaConf.create({})).parse_stream(proc)
+        stream = ClaudeBackend(OmegaConf.create({})).parse_stream(proc, replay)
+    replay.unlink(missing_ok=True)
     session = _stream_result_to_sandbox_result(
         stream, run_dir / "sandbox", "approach.py", session_seconds(log)
     )
@@ -135,6 +138,8 @@ def main() -> None:
     results = json.loads((work / "results.json").read_text(encoding="utf-8"))
     results["agent_cost_usd"] = session.total_cost_usd
     results.update(session.generation_metrics.to_dict())
+    for key in ("model_wait_time_s", "experiment_time_s", "other_tool_time_s"):
+        results[f"gen_{key}"] = None  # the parser measures them during the session
     results["finished_by"] = "finish_run.py"
     results["renamed_sandbox_files"] = renamed
     part = run_dir / "results.json.part"
