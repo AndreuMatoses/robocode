@@ -105,6 +105,7 @@ class Run:
     agent_s: float | None = None  # start of the agent run to its results.json
     cost: float | None = None
     solve_rate: float | None = None
+    held: bool = False  # not uploaded: the harness lost batches of the evaluation
     note: str = ""
 
     @property
@@ -288,6 +289,18 @@ def eval_problem(run: Run) -> str | None:
                 ]
             )
     return None
+
+
+def lost_batches(run: Run) -> int:
+    """How many whole batches of the full evaluation the harness lost.
+
+    One world with an invalid state (NaN) ends its batch, and every episode of
+    every policy in the batch then counts as crashed, so as not solved.
+    """
+    log = OUTPUTS / f"{run.name}-fulleval.log"
+    pattern = re.compile(r"Batch eval of count=.* failed$")
+    with open(log, encoding="utf-8", errors="replace") as lines:
+        return sum(bool(pattern.search(line.rstrip())) for line in lines)
 
 
 def trace_folders(run: Run) -> dict[int, list[Path]]:
@@ -618,6 +631,11 @@ class Scheduler:
                 results = read_json(OUTPUTS / f"{run.name}-fulleval" / "results.json")
                 run.solve_rate = results.get("solve_rate")
                 self.end_stage(run, "traces")
+                lost = lost_batches(run)
+                run.held = lost > 0
+                if lost:
+                    run.note = f"HELD: the evaluation lost {lost} batches"
+                    self.event(f"ALERT {run.name} {run.note}, no upload")
             elif "results.json" in problem:
                 self.retry(run, problem)
             else:  # a policy file that is missing or does not load: no retry helps
@@ -693,8 +711,8 @@ class Scheduler:
         spare = self.spare_gb(free)
         if not self.running("upload") and spare >= lim["upload_gb"]:
             for run in self.waiting("upload"):
-                if run.agent_pid:
-                    continue  # its commit videos are not finished
+                if run.agent_pid or run.held:
+                    continue  # its commit videos are not finished, or no valid result
                 self.start_upload(run)
                 spare -= lim["upload_gb"]
                 break
