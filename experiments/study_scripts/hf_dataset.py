@@ -18,6 +18,10 @@ A batch has only the runs that are not in the data set yet and that have a compl
 full evaluation (``<run folder>-fulleval/results.json``). Each batch writes new table
 files, so two computers can add batches and never write over the files of the other.
 
+With ``--pending``, runs without a full evaluation are in the batch too. Their results
+are empty and their ``note`` starts with ``PENDING_NOTE``. After the evaluation,
+``build --replace`` with the same batch name adds the results.
+
 The private eval seed and the batch seeds that come from it are removed from every
 file (see ``scrub``). ``build`` then searches the whole batch for these values and
 for the Claude token, and it stops if it finds one. ``upload`` makes the same check
@@ -62,6 +66,21 @@ WITHHELD = "WITHHELD"
 SECRET_KEYS = {"eval_seed", "batch_seed", "mean_batch_seed"}
 PATCH_LIMIT = 1_000_000
 SKIP_NAMES = {"env_server_port", "__pycache__"}
+
+# numeric columns of ``runs`` and ``policies`` that a pending run leaves empty
+RESULT_COLUMNS = {
+    "solve_rate",
+    "best_policy_solve_rate",
+    "design_count_solve_rate",
+    "held_out_count_solve_rate",
+    "num_crashed_episodes",
+    "mean_eval_steps",
+    "mean_eval_reward",
+    "eval_num_tasks",
+    "eval_timeout_s",
+    "eval_worlds_per_batch",
+}
+PENDING_NOTE = "Full evaluation pending (TBD)"
 
 # Runs whose history needs a word (key: the run folder).
 NOTES = {
@@ -238,11 +257,9 @@ def stage_run(run_dir: Path, stage: Path, secrets: Secrets) -> None:
         capture_output=True,
         check=True,
     )
-    _copy_tree(
-        run_dir.with_name(run_dir.name + "-fulleval"),
-        stage / "fulleval",
-        skip=SKIP_NAMES,
-    )
+    eval_dir = run_dir.with_name(run_dir.name + "-fulleval")
+    if eval_finished(_json(eval_dir / "results.json")):  # not for a pending run
+        _copy_tree(eval_dir, stage / "fulleval", skip=SKIP_NAMES)
     for other in _other_evals(run_dir):
         suffix = other.name.removeprefix(run_dir.name + "-fulleval_")
         _copy_tree(other, stage / "other_evals" / suffix, skip=SKIP_NAMES)
@@ -368,6 +385,12 @@ def _policies_of(results: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"policy_file": "approach.py", **results}]
 
 
+def _policy_files(run_dir: Path) -> list[str]:
+    """The policy files in the sandbox of a run, in the order of their index."""
+    names = [p.name for p in (run_dir / "sandbox").glob("approach*.py")]
+    return sorted(filter(POLICY_FILE.match, names), key=policy_index)
+
+
 def _by_count_mean(results: dict[str, Any]) -> dict[str, Any] | None:
     """The mean solve rate of the policies for each object count."""
     if "by_count_mean_solve_rate" in results:
@@ -450,8 +473,11 @@ def run_tables(
     run_id = f"{method_id}/{env}/seed{seed}"
     cfg = _config(run_dir)
     eval_dir = run_dir.with_name(run_dir.name + "-fulleval")
-    eval_cfg = _config(eval_dir)
-    raw = json.loads((eval_dir / "results.json").read_text())
+    raw = _json(eval_dir / "results.json")
+    pending = not eval_finished(raw)
+    if pending:
+        raw = {"policies": [{"policy_file": f} for f in _policy_files(run_dir)]}
+    eval_cfg = None if pending else _config(eval_dir)
     collect_batch_seeds(raw, secrets.batch_seeds)
     results = clean_results(raw)
     agent = _json(run_dir / "results.json") or {}
@@ -483,7 +509,7 @@ def run_tables(
                 "largest_count_all_solved": pol.get("largest_count_all_solved"),
                 "largest_count_any_solved": pol.get("largest_count_any_solved"),
                 "eval_complete": pol.get("eval_complete"),
-                "by_count": json.dumps(pol.get("by_count")),
+                "by_count": None if pending else json.dumps(pol.get("by_count")),
             }
         )
         for i, ep in enumerate(pol.get("per_episode", [])):
@@ -491,6 +517,8 @@ def run_tables(
 
     rates = [p["solve_rate"] for p in policies if p["solve_rate"] is not None]
     notes = [NOTES[run_dir.name]] if run_dir.name in NOTES else []
+    if pending:
+        notes.insert(0, f"{PENDING_NOTE}: the result columns are empty.")
     if sessions:
         note_file = cfg.approach.get("continue_note_file")
         notes.append(
@@ -535,18 +563,24 @@ def run_tables(
         "num_sessions": 1 + len(sessions),
         "solve_rate": float(sum(rates) / len(rates)) if rates else None,
         "best_policy_solve_rate": max(rates) if rates else None,
-        "by_count_mean_solve_rate": json.dumps(_by_count_mean(results)),
-        "num_crashed_episodes": int(
-            sum(p["num_crashed_episodes"] or 0 for p in policies)
+        "by_count_mean_solve_rate": (
+            None if pending else json.dumps(_by_count_mean(results))
+        ),
+        "num_crashed_episodes": (
+            None
+            if pending
+            else int(sum(p["num_crashed_episodes"] or 0 for p in policies))
         ),
         "agent_cost_usd": agent.get(
             "agent_cost_usd", _stream_cost(run_dir / "stream.jsonl")
         ),
         "num_commits": int(_git(sandbox, "rev-list", "--count", "HEAD").strip()),
-        "eval_num_tasks": int(eval_cfg.num_eval_tasks),
-        "eval_timeout_s": float(eval_cfg.eval_timeout),
-        "eval_worlds_per_batch": int(eval_cfg.batch_env.worlds_per_batch),
-        "eval_nconmax": eval_cfg.batch_env.get("nconmax"),
+        "eval_num_tasks": int(eval_cfg.num_eval_tasks) if eval_cfg else None,
+        "eval_timeout_s": float(eval_cfg.eval_timeout) if eval_cfg else None,
+        "eval_worlds_per_batch": (
+            int(eval_cfg.batch_env.worlds_per_batch) if eval_cfg else None
+        ),
+        "eval_nconmax": eval_cfg.batch_env.get("nconmax") if eval_cfg else None,
         "agent_batch_env": bool(cfg.batch_env.agent),
         "max_steps": int(cfg.max_steps),
         "source_run_folder": run_dir.name,
@@ -714,11 +748,18 @@ def card(runs: pd.DataFrame, policies: pd.DataFrame) -> str:
         sub = runs[runs.method_id == method]
         lines.append(
             f"| `{method}` | {int(sub.num_policies.iloc[0])} | {len(sub)} | "
-            f"{sub.environment.nunique()} | {sub.solve_rate.mean():.2f} | "
-            f"{sub.best_policy_solve_rate.mean():.2f} |"
+            f"{sub.environment.nunique()} | {pd.to_numeric(sub.solve_rate).mean():.2f} | "
+            f"{pd.to_numeric(sub.best_policy_solve_rate).mean():.2f} |"
         )
     envs = ", ".join(f"`{e}`" for e in sorted(runs.environment.unique()))
     body = "\n".join(lines)
+    pending = runs[runs.note.fillna("").str.startswith(PENDING_NOTE)]
+    if len(pending):
+        ids = ", ".join(f"`{r}`" for r in sorted(pending.run_id))
+        body += (
+            f"\n\n{PENDING_NOTE} for {len(pending)} runs: their result columns are "
+            f"empty, and the solve rates above leave them out. {ids}"
+        )
     return (
         CARD_HEAD + body + f"\n\nEnvironments: {envs}. {len(runs)} runs and "
         f"{len(policies)} policies.\n" + CARD_TAIL
@@ -741,12 +782,17 @@ def remote_batch_runs(batch: str) -> set[str]:
 
 
 def build(
-    batch: str, only: list[str] | None, with_traces: bool, replace: bool = False
+    batch: str,
+    only: list[str] | None,
+    with_traces: bool,
+    replace: bool = False,
+    pending: bool = False,
 ) -> None:
     """Write the runs that are not on the Hub yet to ``outputs/hf_dataset/<batch>``.
 
     With *replace*, build the runs of this batch on the Hub again; its upload then
-    overwrites the files of the batch.
+    overwrites the files of the batch. With *pending*, also build the runs that have no
+    finished full evaluation.
     """
     secrets = Secrets()
     out = OUT / batch
@@ -766,14 +812,19 @@ def build(
         if run_id in done:
             continue
         results = _json(run_dir.with_name(run_dir.name + "-fulleval") / "results.json")
-        if not eval_finished(results):
+        if not eval_finished(results) and not pending:
             print(f"skip {run_dir.name}: no finished full evaluation", flush=True)
             continue
         if with_traces:
-            k = len(_policies_of(results))
+            files = (
+                [p["policy_file"] for p in _policies_of(results)]
+                if eval_finished(results)
+                else _policy_files(run_dir)
+            )
+            k = int(_config(run_dir).approach.get("num_policies", 1))
             missing = []
-            for pol in _policies_of(results):
-                i = policy_index(pol["policy_file"])
+            for file in files:
+                i = policy_index(file)
                 rec = TRACES / (method_id if k == 1 else f"{method_id}-p{i}")
                 got = trace_dirs(rec / env / f"seed{seed}", counts.get(env))
                 if len(got) < len(TRACE_INSTANCES):
@@ -833,7 +884,12 @@ def build(
         scrub_tree(out / "traces", secrets)
 
     for table, rows in tables.items():
+        if not rows:
+            continue  # no episodes: every run of the batch is pending
         frame = pd.DataFrame(rows)
+        for column in RESULT_COLUMNS & set(frame.columns):  # empty: NaN, not objects
+            if frame[column].isna().all():
+                frame[column] = frame[column].astype("float64")
         path = out / "data" / table / f"{batch}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(path, index=False)
@@ -910,13 +966,18 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="build the runs of this batch again although the Hub has them",
     )
+    b.add_argument(
+        "--pending",
+        action="store_true",
+        help="also build runs without a full evaluation (with empty results)",
+    )
     u = sub.add_parser("upload", help="upload a built batch to the Hub (private)")
     u.add_argument("--batch", required=True)
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.batch):
         raise SystemExit("--batch must use only letters, digits, '.', '_' and '-'")
     if args.command == "build":
-        build(args.batch, args.runs, not args.no_traces, args.replace)
+        build(args.batch, args.runs, not args.no_traces, args.replace, args.pending)
     else:
         upload(args.batch)
 

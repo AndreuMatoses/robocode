@@ -13,8 +13,9 @@ Each run of the job files goes through these stages:
 
 Long evaluations can wait for another computer. Each scenario first gets one
 evaluation here. If it takes longer than ``defer_eval_min``, the other runs of the
-scenario skip to their traces and then stay in the stage ``later``, without an upload.
-A scenario in ``eval_here`` (limits) is evaluated here in any case, and its runs in
+scenario skip to their traces, go to the data set with empty results
+(``hf_dataset.py build --pending``), and then stay in the stage ``later``. An
+evaluation replaces the upload. A scenario in ``eval_here`` (limits) is evaluated here in any case, and its runs in
 ``later`` come back.
 
 Host memory is the limit, so new work is admitted on measured memory. The scheduler
@@ -676,14 +677,15 @@ class Scheduler:
             if not self.alive(run.pid, run.start_ticks, run.boot):
                 problem = traces_problem(run)
                 if problem is None:
-                    evaluated = eval_problem(run) is None
-                    self.end_stage(run, "upload" if evaluated else "later")
+                    self.end_stage(run, "upload")
                 else:
                     self.retry(run, problem)
         for run in self.running("upload"):
             if not self.alive(run.pid, run.start_ticks, run.boot):
                 if (LOGS / f"{run.name}.uploaded").exists():
-                    self.end_stage(run, "done")
+                    evaluated = eval_problem(run) is None
+                    self.end_stage(run, "done" if evaluated else "later")
+                    run.replace = not evaluated
                     run.note = ""
                 else:
                     self.retry(run, "the build or the upload failed (see its log)")
@@ -712,11 +714,17 @@ class Scheduler:
                     )
         for run in self.waiting("eval"):
             if self.deferred(run.scenario) and not run.redo:
-                run.stage = "traces" if traces_problem(run) else "later"
+                run.stage = (
+                    "traces"
+                    if traces_problem(run)
+                    else "later" if run.replace else "upload"
+                )
                 self.event(f"LATER eval {run.name}")
         for run in self.waiting("later"):
             if not self.deferred(run.scenario):
                 run.stage = "eval"
+            elif not run.replace:  # not in the data set yet
+                run.stage = "upload"
 
     def check_costs(self) -> None:
         """Alert once when the mean cost of a run is much above the plan."""
@@ -864,6 +872,7 @@ class Scheduler:
         mark = LOGS / f"{run.name}.uploaded"
         mark.unlink(missing_ok=True)
         replace = " --replace" if run.replace else ""
+        replace += " --pending" if eval_problem(run) else ""
         script = (
             f"set -e; {hf} build --batch {batch}{replace} --runs {run.name}; "
             f"{hf} upload --batch {batch}; touch {mark}"

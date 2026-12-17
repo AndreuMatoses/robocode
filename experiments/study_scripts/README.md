@@ -128,8 +128,11 @@ $H upload --batch m2-2026-12-20
   evaluated.
 - **Evaluations on another computer:** `scheduler.py` times one full evaluation of
   each scenario. If it takes more than `defer_eval_min` (45 min), the other runs of
-  the scenario get only their traces and wait in the state "eval later", without an
-  upload. To evaluate them here after all, add the scenario to `eval_here` in
+  the scenario get their traces, go to the data set with empty results and a note
+  that starts with "Full evaluation pending (TBD)" (`hf_dataset.py build --pending`),
+  and wait in the state "eval later". The preliminary evaluation is in the
+  `results.json` of the archive. The full evaluation then replaces the upload
+  (`--replace`). To evaluate them here after all, add the scenario to `eval_here` in
   `limits.json`.
 - **Unstable worlds:** when a world of ScoopPour3D has more constraints than its
   buffer (`nefc overflow` in the log), its state can become NaN. The harness then
