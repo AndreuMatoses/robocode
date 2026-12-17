@@ -499,6 +499,13 @@ def run_tables(
             " previous_sessions/ in the archive has the earlier sessions;"
             " agent_cost_usd counts all sessions."
         )
+    if (run_dir.parent / "crashed" / f"{run_dir.name}-fulleval.lost").is_dir():
+        notes.append(
+            "The first full evaluation lost whole batches, because the simulation of "
+            "one world became unstable. Only these batches ran again, with the same "
+            "seeds; there, an unstable world counts as one crashed episode (error "
+            "UnstableWorld). robocode: experiments/study_scripts/eval_worlds.py."
+        )
     if _other_evals(run_dir):
         names = ", ".join(p.name.split("-fulleval_")[1] for p in _other_evals(run_dir))
         notes.append(
@@ -721,13 +728,33 @@ def card(runs: pd.DataFrame, policies: pd.DataFrame) -> str:
 # --- commands ------------------------------------------------------------------
 
 
-def build(batch: str, only: list[str] | None, with_traces: bool) -> None:
-    """Write the runs that are not on the Hub yet to ``outputs/hf_dataset/<batch>``."""
+def remote_batch_runs(batch: str) -> set[str]:
+    """The run ids of *batch* on the Hub (empty if the Hub does not have it)."""
+    # pylint: disable-next=import-outside-toplevel,import-error
+    from huggingface_hub import HfApi, hf_hub_download  # type: ignore[import-not-found]
+
+    name = f"data/runs/{batch}.parquet"
+    if not HfApi().file_exists(HF_REPO, name, repo_type="dataset"):
+        return set()
+    frame = pd.read_parquet(hf_hub_download(HF_REPO, name, repo_type="dataset"))
+    return set(frame.run_id)
+
+
+def build(
+    batch: str, only: list[str] | None, with_traces: bool, replace: bool = False
+) -> None:
+    """Write the runs that are not on the Hub yet to ``outputs/hf_dataset/<batch>``.
+
+    With *replace*, build the runs of this batch on the Hub again; its upload then
+    overwrites the files of the batch.
+    """
     secrets = Secrets()
     out = OUT / batch
     if out.exists():
         raise SystemExit(f"{out} exists; remove it or choose another batch name")
     remote = remote_tables()
+    old_runs = remote_batch_runs(batch) if replace else set()
+    remote = {t: f[~f.run_id.isin(old_runs)] for t, f in remote.items()}
     done = set(remote["runs"].run_id) if "runs" in remote else set()
     tables: dict[str, list[dict[str, Any]]] = {t: [] for t in TABLES}
     staged: list[tuple[str, Path, str, int]] = []
@@ -760,6 +787,8 @@ def build(batch: str, only: list[str] | None, with_traces: bool) -> None:
         staged.append((run_id, run_dir, env, seed))
     if not staged:
         raise SystemExit("no new runs")
+    if old_runs - {run_id for run_id, *_ in staged}:
+        raise SystemExit("--replace must build every run of the batch on the Hub")
     bad = verify_tables(tables, secrets)
     if bad:
         print("SECRETS FOUND in the tables; nothing written:", *bad[:20], sep="\n  ")
@@ -876,13 +905,18 @@ def main(argv: list[str] | None = None) -> None:
         "--runs", nargs="*", help="only these run folders (names in outputs/)"
     )
     b.add_argument("--no-traces", action="store_true", help="leave out the traces")
+    b.add_argument(
+        "--replace",
+        action="store_true",
+        help="build the runs of this batch again although the Hub has them",
+    )
     u = sub.add_parser("upload", help="upload a built batch to the Hub (private)")
     u.add_argument("--batch", required=True)
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.batch):
         raise SystemExit("--batch must use only letters, digits, '.', '_' and '-'")
     if args.command == "build":
-        build(args.batch, args.runs, not args.no_traces)
+        build(args.batch, args.runs, not args.no_traces, args.replace)
     else:
         upload(args.batch)
 

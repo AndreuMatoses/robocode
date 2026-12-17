@@ -42,6 +42,7 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `driver.sh` | Post-process a job file's runs scenario by scenario, run their full evaluations |
 | `post_runs.sh` | Register runs, record their traces, make grid videos, queue evaluations |
 | `full_eval.sh` | Full evaluation of one finished run (100 episodes) |
+| `full_eval_worlds.sh`, `eval_worlds.py` | `full_eval.sh`, but an unstable world (NaN state) loses only its own episode, not its batch; `REDO_FROM=<results.json>` runs only the lost batches of an earlier evaluation. `scheduler.py` uses it |
 | `eval_queue.sh` | Run the evaluations of a queue file, a few at a time |
 | `run_continue.sh` | Continue a run's agent session with a new budget (neutral note only) |
 | `scenarios.txt` | Scenario label, config, registry name and trace count |
@@ -125,6 +126,14 @@ $H upload --batch m2-2026-12-20
 - **Import rule:** a policy that imports outside the allowlist (including
   `__import__`) scores 0. With several policy files, the other files are still
   evaluated.
+- **Unstable worlds:** when a world of ScoopPour3D has more constraints than its
+  buffer (`nefc overflow` in the log), its state can become NaN. The harness then
+  scores every episode of the batch, of all policies, as crashed (`Batch eval of
+  count=... failed`). `full_eval_worlds.sh` scores only the unstable world as
+  crashed. A larger constraint buffer would change the physics, so it stays as it is.
+  The preliminary evaluation of an agent run still loses the whole batch.
+- **Replacing a result:** `hf_dataset.py build --replace --batch <same batch>` builds
+  a run that the Hub has already; the upload overwrites the files of the batch.
 - **Contact buffer:** Rearrange3D needs `batch_env.nconmax=512`; `full_eval.sh`
   sets it for all scenarios (it does not change the physics).
 - **Traces:** `record.py` uses the batch timestep (0.002 s) for batch runs; the

@@ -6,7 +6,8 @@
 Each run of the job files goes through these stages:
 
     agent   run_agent.sh (agent session, preliminary evaluation, commit videos)
-    eval    full_eval.sh (starts when the agent run has its results.json)
+    eval    full_eval_worlds.sh (starts when the agent run has its results.json);
+            batches that the harness lost run once more
     traces  post_runs.sh (registry, traces, grid videos), then motion.py
     upload  hf_dataset.py build and upload, one run for each batch (m2-<run folder>)
 
@@ -106,6 +107,8 @@ class Run:
     cost: float | None = None
     solve_rate: float | None = None
     held: bool = False  # not uploaded: the harness lost batches of the evaluation
+    redo: str = ""  # an evaluation with lost batches, which only run again
+    replace: bool = False  # the data set has an earlier result of this run
     note: str = ""
 
     @property
@@ -619,6 +622,17 @@ class Scheduler:
                 shutil.move(str(OUTPUTS / name), str(target / name))
         return str(target.relative_to(REPO))
 
+    def redo_lost(self, run: Run, lost: int) -> None:
+        """Run only the lost batches of the evaluation again (see eval_worlds.py)."""
+        old = OUTPUTS / "crashed" / f"{run.name}-fulleval.lost"
+        old.parent.mkdir(exist_ok=True)
+        (OUTPUTS / f"{run.name}-fulleval").rename(old)
+        (OUTPUTS / f"{run.name}-fulleval.log").rename(old.with_name(old.name + ".log"))
+        run.redo = str(old / "results.json")
+        run.pid, run.start_ticks, run.started = None, None, None
+        run.solve_rate = None
+        self.event(f"REDO {run.name}: {lost} lost batches of the evaluation")
+
     def check_jobs(self) -> None:
         """Look at each running job, and at the results of the jobs that ended."""
         for run in self.running("agent"):
@@ -630,8 +644,12 @@ class Scheduler:
             if problem is None:
                 results = read_json(OUTPUTS / f"{run.name}-fulleval" / "results.json")
                 run.solve_rate = results.get("solve_rate")
-                self.end_stage(run, "traces")
                 lost = lost_batches(run)
+                if lost and not run.redo:
+                    self.redo_lost(run, lost)
+                    continue
+                recorded = traces_problem(run) is None
+                self.end_stage(run, "upload" if recorded else "traces")
                 run.held = lost > 0
                 if lost:
                     run.note = f"HELD: the evaluation lost {lost} batches"
@@ -734,8 +752,12 @@ class Scheduler:
             if spare < lim["eval_gb"] or gpu < 6000:
                 break
             self.eval_wait.pop(run.name, None)
-            command = [str(SCRIPTS / "full_eval.sh"), run.name, run.env]
-            self.start(run, [*command, str(run.k), run.seed, *run.args[5:]])
+            command = [str(SCRIPTS / "full_eval_worlds.sh"), run.name, run.env]
+            self.start(
+                run,
+                [*command, str(run.k), run.seed, *run.args[5:]],
+                {"REDO_FROM": run.redo},
+            )
             spare -= lim["eval_gb"]
         waiting = self.waiting("agent")
         if (
@@ -794,8 +816,10 @@ class Scheduler:
         shutil.rmtree(BATCHES / batch, ignore_errors=True)  # of a failed attempt
         hf = " ".join(HF)
         mark = LOGS / f"{run.name}.uploaded"
+        mark.unlink(missing_ok=True)
+        replace = " --replace" if run.replace else ""
         script = (
-            f"set -e; {hf} build --batch {batch} --runs {run.name}; "
+            f"set -e; {hf} build --batch {batch}{replace} --runs {run.name}; "
             f"{hf} upload --batch {batch}; touch {mark}"
         )
         self.start(run, ["bash", "-c", script])
