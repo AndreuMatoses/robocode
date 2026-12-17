@@ -14,8 +14,9 @@ Each run of the job files goes through these stages:
 Long evaluations can wait for another computer. Each scenario first gets one
 evaluation here. If it takes longer than ``defer_eval_min``, the other runs of the
 scenario skip to their traces, go to the data set with empty results
-(``hf_dataset.py build --pending``), and then stay in the stage ``later``. An
-evaluation replaces the upload. A scenario in ``eval_here`` (limits) is evaluated here in any case, and its runs in
+(``hf_dataset.py build --pending``), and then stay in the stage ``later``. Other
+computers evaluate them with ``eval_pending.py``; the scheduler fetches the results.
+An evaluation replaces the upload. A scenario in ``eval_here`` (limits) is evaluated here in any case, and its runs in
 ``later`` come back.
 
 Host memory is the limit, so new work is admitted on measured memory. The scheduler
@@ -65,7 +66,9 @@ TRACES = OUTPUTS / "strategy_traces_local"
 BATCHES = OUTPUTS / "hf_dataset"
 PYTHON = str(REPO / ".venv" / "bin" / "python")
 HF = ["uv", "run", "--no-sync", "--with", "huggingface_hub", "python"]
+FETCH = [*HF, str(SCRIPTS / "eval_pending.py"), "fetch"]
 HF += [str(SCRIPTS / "hf_dataset.py")]
+FETCH_S = 1800  # time between two looks for evaluations of other computers
 
 TICK_S = 20
 STAGES = ("agent", "eval", "traces", "upload")
@@ -413,6 +416,8 @@ class Scheduler:
         self.history: list[tuple[float, int]] = []
         self.announced: set[str] = set()
         self.slow: set[str] = set()  # scenarios with a long evaluation
+        self.last_fetch = 0.0
+        self.fetch: subprocess.Popen[bytes] | None = None
         self.crashes: list[float] = []
         self.eval_wait: dict[str, float] = {}
         self.load_state()
@@ -700,6 +705,27 @@ class Scheduler:
         return scenario not in self.limits["eval_here"] and (
             scenario in self.slow or scenario in self.limits["defer_evals"]
         )
+
+    def fetch_evals(self) -> None:
+        """Get the evaluations that other computers made (see eval_pending.py)."""
+        if self.fetch is not None and self.fetch.poll() is not None:
+            if self.fetch.returncode:
+                self.event("WARNING the fetch of evaluations failed (logs/fetch.log)")
+            self.fetch = None
+        later = [r for r in self.waiting("later") if r.replace]
+        for run in later:
+            if eval_problem(run) is None:
+                results = read_json(OUTPUTS / f"{run.name}-fulleval" / "results.json")
+                run.solve_rate = results.get("solve_rate")
+                run.stage = "upload"
+                self.event(f"FETCHED eval {run.name}")
+        if later and self.fetch is None and time.time() - self.last_fetch > FETCH_S:
+            self.last_fetch = time.time()
+            with open(LOGS / "fetch.log", "a", encoding="utf-8") as out:
+                # pylint: disable-next=consider-using-with
+                self.fetch = subprocess.Popen(
+                    FETCH, cwd=REPO, stdout=out, stderr=subprocess.STDOUT
+                )
 
     def defer_evals(self) -> None:
         """Find the scenarios with long evaluations, and move their waiting runs on."""
@@ -1054,6 +1080,7 @@ class Scheduler:
         free, gpu, pressure = host_free_gb(), gpu_free_mb(), cpu_pressure()
         self.protect_memory(free)
         self.check_jobs()
+        self.fetch_evals()
         self.defer_evals()
         self.measure(free, gpu, pressure)
         self.start_jobs(host_free_gb(), gpu, pressure)

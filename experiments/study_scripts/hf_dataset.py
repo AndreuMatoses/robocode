@@ -82,6 +82,13 @@ RESULT_COLUMNS = {
 }
 PENDING_NOTE = "Full evaluation pending (TBD)"
 
+LOST_NOTE = (
+    "The first full evaluation lost whole batches, because the simulation of one world "
+    "became unstable. Only these batches ran again, with the same seeds; there, an "
+    "unstable world counts as one crashed episode (error UnstableWorld). robocode: "
+    "experiments/study_scripts/eval_worlds.py."
+)
+
 # Runs whose history needs a word (key: the run folder).
 NOTES = {
     "scooppour-diverse9-opus55-r42": (
@@ -528,12 +535,15 @@ def run_tables(
             " agent_cost_usd counts all sessions."
         )
     if (run_dir.parent / "crashed" / f"{run_dir.name}-fulleval.lost").is_dir():
+        notes.append(LOST_NOTE)
+    remote_eval = _json(eval_dir / "eval_info.json")
+    if remote_eval and not pending:
         notes.append(
-            "The first full evaluation lost whole batches, because the simulation of "
-            "one world became unstable. Only these batches ran again, with the same "
-            "seeds; there, an unstable world counts as one crashed episode (error "
-            "UnstableWorld). robocode: experiments/study_scripts/eval_worlds.py."
+            f"The full evaluation ran on another computer ({remote_eval.get('gpu')}; "
+            "fulleval/eval_info.json in the archive)."
         )
+        if remote_eval.get("redone_batches"):
+            notes.append(LOST_NOTE)
     if _other_evals(run_dir):
         names = ", ".join(p.name.split("-fulleval_")[1] for p in _other_evals(run_dir))
         notes.append(

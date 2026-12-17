@@ -43,6 +43,7 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `post_runs.sh` | Register runs, record their traces, make grid videos, queue evaluations |
 | `full_eval.sh` | Full evaluation of one finished run (100 episodes) |
 | `full_eval_worlds.sh`, `eval_worlds.py` | `full_eval.sh`, but an unstable world (NaN state) loses only its own episode, not its batch; `REDO_FROM=<results.json>` runs only the lost batches of an earlier evaluation. `scheduler.py` uses it |
+| `eval_pending.py` | Full evaluations on other computers, with the data set as the queue (see "Evaluations on other computers") |
 | `eval_queue.sh` | Run the evaluations of a queue file, a few at a time |
 | `run_continue.sh` | Continue a run's agent session with a new budget (neutral note only) |
 | `scenarios.txt` | Scenario label, config, registry name and trace count |
@@ -107,6 +108,33 @@ $H upload --batch m2-2026-12-20
   data set; after an upload, tell it the new commit.
 - Special runs get a `note` in the `runs` table (`NOTES` in the script for a run
   with a history that the files do not show).
+
+## Evaluations on other computers
+
+Runs whose full evaluation is pending are in the data set with empty results. Another
+computer with an NVIDIA GPU can evaluate them (about 3 GB of GPU memory and 4 GB of host
+memory for each evaluation; no Docker and no Claude account). On that computer:
+
+1. Clone the fork, check out `feat/diverse-policies`, and do the setup above without
+   the Docker and Claude steps. `hf auth login` needs write access.
+2. Copy `~/.config/robocode/eval_seed` from the main computer by hand (for example
+   with `scp`), and `chmod 600` it. Never send it through the data set or git.
+
+```bash
+E="uv run --no-sync --with huggingface_hub python experiments/study_scripts/eval_pending.py"
+$E seed-code                      # must print the same 4 characters as on the main computer
+$E check                          # evaluates 3 finished runs again; compare the solve rates
+$E list                           # the pending runs, and who has them
+nohup $E run --computer lab2 > outputs/eval_pending.log 2>&1 &
+```
+
+- `run` claims a run, evaluates it and uploads the result, until no run is left. After a
+  stop, the same command goes on with the run that it had claimed. For two evaluations
+  at a time, start two processes with different labels (`lab2-a`, `lab2-b`).
+- The limit of 60 s of policy time for an episode is real time. If `check` shows a mean
+  policy time much above that of the data set, the CPU is too slow or too busy.
+- The scheduler of the main computer gets the results every 30 minutes and replaces the
+  pending entries. `$E release <run_id>` gives a claimed run back.
 
 ## Lessons (read before a large phase)
 
