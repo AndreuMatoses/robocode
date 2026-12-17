@@ -11,6 +11,12 @@ Each run of the job files goes through these stages:
     traces  post_runs.sh (registry, traces, grid videos), then motion.py
     upload  hf_dataset.py build and upload, one run for each batch (m2-<run folder>)
 
+Long evaluations can wait for another computer. Each scenario first gets one
+evaluation here. If it takes longer than ``defer_eval_min``, the other runs of the
+scenario skip to their traces and then stay in the stage ``later``, without an upload.
+A scenario in ``eval_here`` (limits) is evaluated here in any case, and its runs in
+``later`` come back.
+
 Host memory is the limit, so new work is admitted on measured memory. The scheduler
 measures the memory of each job (its processes, plus its agent container) and keeps
 a reserve for the growth of the jobs that are below their expected size. The limits
@@ -77,6 +83,9 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "max_evals": 2,
     "eval_gb": 8.0,
     "max_eval_cpu_pressure": 20.0,  # /proc/pressure/cpu "some avg60", percent
+    "defer_eval_min": 45,  # a longer evaluation defers the rest of its scenario
+    "defer_evals": [],  # scenarios whose evaluations wait for another computer
+    "eval_here": [],  # scenarios that are never deferred
     "max_traces": 1,
     "traces_gb": 10.0,
     "trace_jobs": 6,
@@ -93,7 +102,8 @@ class Run:
 
     phase: str
     args: list[str]
-    stage: str = "agent"  # the stage it waits for or runs; "done" or "failed"
+    # the stage it waits for or runs; "later" (evaluation deferred), "done", "failed"
+    stage: str = "agent"
     pid: int | None = None  # the leader of the session of the running job
     start_ticks: int | None = None
     boot: str | None = None
@@ -401,6 +411,7 @@ class Scheduler:
         self.usage: dict[str, float] = {}
         self.history: list[tuple[float, int]] = []
         self.announced: set[str] = set()
+        self.slow: set[str] = set()  # scenarios with a long evaluation
         self.crashes: list[float] = []
         self.eval_wait: dict[str, float] = {}
         self.load_state()
@@ -416,6 +427,7 @@ class Scheduler:
         if state:
             self.runs = {name: Run(**row) for name, row in state["runs"].items()}
             self.announced = set(state["announced"])
+            self.slow = set(state.get("slow", []))
             self.last_agent_start = state["last_agent_start"]
 
     def save_state(self) -> None:
@@ -427,6 +439,7 @@ class Scheduler:
                 {
                     "runs": rows,
                     "announced": sorted(self.announced),
+                    "slow": sorted(self.slow),
                     "last_agent_start": self.last_agent_start,
                 },
                 indent=1,
@@ -663,7 +676,8 @@ class Scheduler:
             if not self.alive(run.pid, run.start_ticks, run.boot):
                 problem = traces_problem(run)
                 if problem is None:
-                    self.end_stage(run, "upload")
+                    evaluated = eval_problem(run) is None
+                    self.end_stage(run, "upload" if evaluated else "later")
                 else:
                     self.retry(run, problem)
         for run in self.running("upload"):
@@ -678,6 +692,31 @@ class Scheduler:
                 run.agent_pid, run.agent_ticks, run.agent_boot
             ):
                 run.agent_pid = run.agent_ticks = None
+
+    def deferred(self, scenario: str) -> bool:
+        """True if the evaluations of *scenario* wait for another computer."""
+        return scenario not in self.limits["eval_here"] and (
+            scenario in self.slow or scenario in self.limits["defer_evals"]
+        )
+
+    def defer_evals(self) -> None:
+        """Find the scenarios with long evaluations, and move their waiting runs on."""
+        for run in self.running("eval"):
+            age = (time.time() - (run.started or time.time())) / 60
+            if age > self.limits["defer_eval_min"] and run.scenario not in self.slow:
+                self.slow.add(run.scenario)
+                if self.deferred(run.scenario):
+                    self.event(
+                        f"DEFER the evaluations of {run.scenario}: {run.name} runs "
+                        f"for {age:.0f} min"
+                    )
+        for run in self.waiting("eval"):
+            if self.deferred(run.scenario) and not run.redo:
+                run.stage = "traces" if traces_problem(run) else "later"
+                self.event(f"LATER eval {run.name}")
+        for run in self.waiting("later"):
+            if not self.deferred(run.scenario):
+                run.stage = "eval"
 
     def check_costs(self) -> None:
         """Alert once when the mean cost of a run is much above the plan."""
@@ -698,8 +737,10 @@ class Scheduler:
             groups[f"{run.phase}/{run.scenario}"].append(run)
             groups[run.phase].append(run)
         for key, runs in groups.items():
+            left = sum(r.stage == "later" for r in runs)
+            key += f" ({left} evaluations left for later)" if left else ""
             if key in self.announced or any(
-                r.stage not in ("done", "failed") for r in runs
+                r.stage not in ("done", "failed", "later") for r in runs
             ):
                 continue
             self.announced.add(key)
@@ -741,9 +782,14 @@ class Scheduler:
             for run in self.waiting("traces")[:1]:
                 self.start_traces(run)
                 spare -= lim["traces_gb"]
+        timed = {r.scenario for r in self.runs.values() if "eval" in r.seconds}
         for run in self.waiting("eval"):
             if len(self.running("eval")) >= lim["max_evals"]:
                 break
+            if run.scenario not in timed and any(
+                r.scenario == run.scenario for r in self.running("eval")
+            ):
+                continue  # the first evaluation of a scenario shows how long it takes
             since = self.eval_wait.setdefault(run.name, time.time())
             # The policy-time limit of an episode is wall-clock time, so a busy CPU
             # can cost a slow policy its episodes. Wait for a quieter CPU.
@@ -928,7 +974,12 @@ class Scheduler:
         for phase in dict.fromkeys(r.phase for r in self.runs.values()):
             runs = [r for r in self.runs.values() if r.phase == phase]
             count = Counter(
-                r.stage + ("" if r.pid or r.stage in ("done", "failed") else " (waits)")
+                (
+                    "eval later"
+                    if r.stage == "later"
+                    else r.stage
+                    + ("" if r.pid or r.stage in ("done", "failed") else " (waits)")
+                )
                 for r in runs
             )
             costs = [r.cost for r in runs if r.cost]
@@ -951,6 +1002,8 @@ class Scheduler:
         def state(run: Run) -> str:
             if run.stage in ("done", "failed"):
                 return run.stage
+            if run.stage == "later":
+                return "eval later"
             return f"{run.stage} {'running' if run.pid else 'waits'}"
 
         started = [
@@ -992,6 +1045,7 @@ class Scheduler:
         free, gpu, pressure = host_free_gb(), gpu_free_mb(), cpu_pressure()
         self.protect_memory(free)
         self.check_jobs()
+        self.defer_evals()
         self.measure(free, gpu, pressure)
         self.start_jobs(host_free_gb(), gpu, pressure)
         self.announce()

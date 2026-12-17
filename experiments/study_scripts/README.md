@@ -126,6 +126,11 @@ $H upload --batch m2-2026-12-20
 - **Import rule:** a policy that imports outside the allowlist (including
   `__import__`) scores 0. With several policy files, the other files are still
   evaluated.
+- **Evaluations on another computer:** `scheduler.py` times one full evaluation of
+  each scenario. If it takes more than `defer_eval_min` (45 min), the other runs of
+  the scenario get only their traces and wait in the state "eval later", without an
+  upload. To evaluate them here after all, add the scenario to `eval_here` in
+  `limits.json`.
 - **Unstable worlds:** when a world of ScoopPour3D has more constraints than its
   buffer (`nefc overflow` in the log), its state can become NaN. The harness then
   scores every episode of the batch, of all policies, as crashed (`Batch eval of
