@@ -399,6 +399,23 @@ def rate_limited(run: Run) -> bool:
     return text.rfind("Rate-limited (") > text.rfind("Woke up after rate-limit")
 
 
+# A usage limit that the harness does not recognize as one (it names a date, as in
+# "resets Dec 23, 12am (UTC)") ends the session, and the harness then evaluates the
+# unfinished policies as if the run were complete.
+_USAGE_STOP_RE = re.compile(r"Agent stopped \(.*hit your (?:\w+\s+)*limit")
+
+
+def stopped_by_usage_limit(run: Run) -> bool:
+    """The agent session of this run ended at a usage limit, not at its budget."""
+    try:
+        text = (run.folder / "run_experiment.log").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    return _USAGE_STOP_RE.search(text) is not None
+
+
 # --- scheduler -----------------------------------------------------------------
 
 
@@ -588,6 +605,16 @@ class Scheduler:
         results = read_json(run.folder / "results.json")
         alive = self.alive(run.pid, run.start_ticks, run.boot)
         cost = (results or {}).get("agent_cost_usd")
+        if results is not None and cost is not None and stopped_by_usage_limit(run):
+            run.cost = cost
+            run.pid, run.start_ticks, run.started = None, None, None
+            run.stage = "failed"
+            run.note = "CUT: the session ended at a usage limit; not evaluated"
+            self.event(
+                f"ALERT {run.name}: the agent session ended at a usage limit "
+                f"(cost ${cost:.2f}); no evaluation, no upload"
+            )
+            return
         if results is not None and cost is not None and cost >= 0.5:
             run.cost = cost
             run.agent_s = time.time() - (run.started or time.time())
