@@ -6,13 +6,14 @@
 # Usage: run_continue.sh <run> <env config> <k> <budget> <seed> [note file] [override ...]
 #   note file: default experiments/continue_notes/interrupted_subagents.md
 #   The earlier run needs at least one policy file.
+#   CONT_NAME: the folder of the new session (default: <run>-cont)
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 run="$1"; env="$2"; k="$3"; budget="$4"; seed="$5"; shift 5
 note="${1:-experiments/continue_notes/interrupted_subagents.md}"; [ $# -gt 0 ] && shift
 cd "$REPO"
 wait_for_agent_resources
-name="${run}-cont"
+name="${CONT_NAME:-${run}-cont}"
 CLAUDE_CODE_OAUTH_TOKEN="$(cat "$CLAUDE_TOKEN_FILE")"
 export CLAUDE_CODE_OAUTH_TOKEN
 "$PY" experiments/run_experiment.py \

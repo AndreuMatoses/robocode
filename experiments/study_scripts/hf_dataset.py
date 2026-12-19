@@ -51,6 +51,12 @@ OUT = REPO / "outputs" / "hf_dataset"
 HF_REPO = "andreu-collabs/diverse-strategies-gentamp"
 EVAL_SEED_FILE = Path(os.environ.get("EVAL_SEED_FILE", "~/.config/robocode/eval_seed"))
 TOKEN_FILE = Path(os.environ.get("CLAUDE_TOKEN_FILE", "~/.config/claude-lab/token"))
+# Every Claude account that agent runs may use: no upload may contain any of them.
+TOKEN_FILES = (
+    TOKEN_FILE,
+    Path("~/.config/claude-lab/token"),
+    Path("~/.config/claude-personal/token"),
+)
 TABLES = ("runs", "policies", "episodes", "commits", "programs")
 SCENARIOS = Path(__file__).resolve().parent / "scenarios.txt"
 TRACE_INSTANCES = range(10)  # start layouts 0..9 of each policy (the analysis)
@@ -121,6 +127,9 @@ class Secrets:
     def __init__(self) -> None:
         self.eval_seed = _read_secret(EVAL_SEED_FILE)
         self.token = _read_secret(TOKEN_FILE)
+        self.tokens = {self.token} | {
+            _read_secret(p) for p in TOKEN_FILES if p.expanduser().exists()
+        }
         self.batch_seeds: set[str] = set()
 
         self._cache: tuple[int, re.Pattern[str], re.Pattern[bytes]] | None = None
@@ -149,7 +158,7 @@ class Secrets:
 
     def find(self, data: bytes) -> str | None:
         """The kind of secret in *data*, or None."""
-        if self.token.encode() in data:
+        if any(token.encode() in data for token in self.tokens):
             return "token"
         if self._patterns()[1].search(data):
             return "seed"

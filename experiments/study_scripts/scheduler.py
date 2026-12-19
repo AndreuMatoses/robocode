@@ -97,6 +97,12 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "evict_gb": 2.5,  # below this, stop the newest evaluation or trace job
     "max_attempts": 3,
     "cost_alert_usd": 30.0,  # alert when the mean cost of a run is above this
+    # Claude token files that agent runs may use, in order: a run starts with the
+    # first account that is not at a usage limit.
+    "accounts": ["~/.config/claude-lab/token"],
+    "usage_alert": 0.9,  # alert when an account has used this much of a limit
+    "account_until": {},  # token file -> epoch after which no new run uses it
+    "agent_first": [],  # runs whose agent sessions start before all others
 }
 
 
@@ -123,6 +129,8 @@ class Run:
     held: bool = False  # not uploaded: the harness lost batches of the evaluation
     redo: str = ""  # an evaluation with lost batches, which only run again
     replace: bool = False  # the data set has an earlier result of this run
+    cont_from: str = ""  # an earlier session folder to continue (a usage limit)
+    account: str = ""  # the token file of the agent session
     note: str = ""
 
     @property
@@ -416,6 +424,37 @@ def stopped_by_usage_limit(run: Run) -> bool:
     return _USAGE_STOP_RE.search(text) is not None
 
 
+def has_session(run: Run) -> bool:
+    """The run has what a continuation needs: a policy file and a stored session."""
+    sandbox = run.folder / "sandbox"
+    return any(sandbox.glob("approach*.py")) and any(
+        (sandbox / ".agent_sessions").glob("**/*.jsonl")
+    )
+
+
+def last_limit_event(run: Run) -> dict[str, Any] | None:
+    """The last ``rate_limit_info`` in the stream of the agent session."""
+    path = run.folder / "stream.jsonl"
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 4_000_000))
+            tail = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        if '"rate_limit_event"' in line:
+            try:
+                return json.loads(line).get("rate_limit_info")
+            except ValueError:
+                continue
+    return None
+
+
+def account_name(token_file: str) -> str:
+    """A name for the account of a token file (its folder, as claude-lab)."""
+    return Path(token_file).expanduser().parent.name
+
+
 # --- scheduler -----------------------------------------------------------------
 
 
@@ -437,7 +476,14 @@ class Scheduler:
         self.fetch: subprocess.Popen[bytes] | None = None
         self.crashes: list[float] = []
         self.eval_wait: dict[str, float] = {}
+        # token file -> (time when its usage limit resets, kind of limit)
+        self.blocked: dict[str, list[Any]] = {}
+        self.account_use: dict[str, str] = {}  # token file -> last use, for status
         self.load_state()
+        for run in self.runs.values():
+            if run.stage == "failed" and run.note.startswith("CUT"):
+                self.block_account(run)
+                self.continue_later(run)
         for path in job_files:
             self.add_jobs(path)
         self.save_state()
@@ -452,6 +498,7 @@ class Scheduler:
             self.announced = set(state["announced"])
             self.slow = set(state.get("slow", []))
             self.last_agent_start = state["last_agent_start"]
+            self.blocked = state.get("blocked", {})
 
     def save_state(self) -> None:
         """Write ``state.json`` in one step."""
@@ -464,6 +511,7 @@ class Scheduler:
                     "announced": sorted(self.announced),
                     "slow": sorted(self.slow),
                     "last_agent_start": self.last_agent_start,
+                    "blocked": self.blocked,
                 },
                 indent=1,
             )
@@ -580,7 +628,11 @@ class Scheduler:
         Runs that were started before (a restart) come first.
         """
         found = [r for r in self.runs.values() if r.stage == stage and not r.pid]
-        return sorted(found, key=lambda r: 0 if r.attempts.get(stage) else 1)
+        first = self.limits["agent_first"] if stage == "agent" else []
+        return sorted(
+            found,
+            key=lambda r: (0 if r.name in first else 1, 0 if r.attempts.get(stage) else 1),
+        )
 
     def end_stage(self, run: Run, next_stage: str) -> None:
         """Go to *next_stage* after the job of the current stage succeeded."""
@@ -605,15 +657,25 @@ class Scheduler:
         results = read_json(run.folder / "results.json")
         alive = self.alive(run.pid, run.start_ticks, run.boot)
         cost = (results or {}).get("agent_cost_usd")
-        if results is not None and cost is not None and stopped_by_usage_limit(run):
-            run.cost = cost
+        if stopped_by_usage_limit(run):
+            if alive:
+                return  # run_agent.sh still renders the videos of the session
+            self.block_account(run)
             run.pid, run.start_ticks, run.started = None, None, None
-            run.stage = "failed"
-            run.note = "CUT: the session ended at a usage limit; not evaluated"
-            self.event(
-                f"ALERT {run.name}: the agent session ended at a usage limit "
-                f"(cost ${cost:.2f}); no evaluation, no upload"
-            )
+            run.attempts["agent"] = max(0, run.attempts.get("agent", 1) - 1)
+            if results is not None and cost is not None and has_session(run):
+                run.cost = cost
+                self.event(
+                    f"ALERT {run.name}: the agent session ended at a usage limit "
+                    f"(cost ${cost:.2f}); it continues in a new session"
+                )
+                self.continue_later(run)
+            else:  # nothing to continue: start it again
+                moved = self.move_aside(run)
+                self.event(
+                    f"ALERT {run.name}: the agent session ended at a usage limit "
+                    f"before any policy file (moved to {moved}); it starts again"
+                )
             return
         if results is not None and cost is not None and cost >= 0.5:
             run.cost = cost
@@ -655,6 +717,77 @@ class Scheduler:
         self.crashes.append(time.time())
         self.event(f"CRASH agent {run.name}: {reason} (moved to {moved})")
         self.retry(run, reason)
+
+    def continue_later(self, run: Run) -> None:
+        """Keep the cut session as ``<run>-s<n>``; the run continues it later."""
+        n = 1
+        while (OUTPUTS / f"{run.name}-s{n}").exists():
+            n += 1
+        earlier = f"{run.name}-s{n}"
+        for suffix in ("", ".log", "-history.log"):
+            if (OUTPUTS / f"{run.name}{suffix}").exists():
+                shutil.move(
+                    str(OUTPUTS / f"{run.name}{suffix}"),
+                    str(OUTPUTS / f"{earlier}{suffix}"),
+                )
+        run.cont_from = earlier
+        run.stage, run.note = "agent", f"continues {earlier} (usage limit)"
+        self.event(f"CONTINUE {run.name}: a new session continues {earlier}")
+
+    def block_account(self, run: Run) -> None:
+        """Start no agent run with the account of *run* until its limit resets."""
+        info = last_limit_event(run) or {}
+        reset = float(info.get("resetsAt") or time.time() + 3600)
+        account = run.account or self.limits["accounts"][0]
+        if self.blocked.get(account, [0])[0] < reset:
+            self.blocked[account] = [reset, info.get("rateLimitType")]
+            self.event(
+                f"ALERT account {account_name(account)} is at its "
+                f"{info.get('rateLimitType')} usage limit until "
+                f"{time.strftime('%a %b %d %H:%M', time.localtime(reset))}"
+            )
+
+    def pick_account(self) -> str | None:
+        """The first account of ``accounts`` that is not at a usage limit."""
+        for account in self.limits["accounts"]:
+            if not Path(account).expanduser().exists():
+                continue
+            if self.blocked.get(account, [0])[0] > time.time():
+                continue
+            until = self.limits["account_until"].get(account)
+            if until is not None and time.time() > float(until):
+                continue
+            return account
+        return None
+
+    def watch_usage(self) -> None:
+        """Alert when an account nears a usage limit; block one that reached it."""
+        for run in self.running("agent"):
+            info = last_limit_event(run)
+            if not info:
+                continue
+            account = run.account or self.limits["accounts"][0]
+            used = info.get("utilization")
+            kind = info.get("rateLimitType")
+            reset = info.get("resetsAt") or 0
+            if info.get("status") == "rejected":
+                if self.blocked.get(account, [0])[0] < float(reset):
+                    self.block_account(run)
+                continue
+            if used is None:
+                continue
+            self.account_use[account] = (
+                f"{used:.0%} of its {kind} limit (resets "
+                f"{time.strftime('%a %b %d %H:%M', time.localtime(reset))})"
+            )
+            key = f"usage {account} {kind} {reset}"
+            if used >= float(self.limits["usage_alert"]) and key not in self.announced:
+                self.announced.add(key)
+                self.event(
+                    f"ALERT account {account_name(account)} has used {used:.0%} of "
+                    f"its {kind} usage limit (resets "
+                    f"{time.strftime('%a %b %d %H:%M', time.localtime(reset))})"
+                )
 
     def move_aside(self, run: Run) -> str:
         """Move the folder and the logs of a crashed agent run away."""
@@ -884,13 +1017,35 @@ class Scheduler:
                 self.event("ALERT 3 crashes in one hour: no new agent runs for a while")
             return
         self.announced.discard("crashes")
+        account = self.pick_account()
+        if account is None:
+            return  # every account is at a usage limit
         self.last_agent_start = time.time()
+        run = waiting[0]
+        run.account = account
         # The scheduler has checked the memory, so the guards of run_agent.sh are off.
-        self.start(
-            waiting[0],
-            [str(SCRIPTS / "run_agent.sh"), *waiting[0].args],
-            {"MIN_HOST_FREE_GB": "0", "MIN_GPU_FREE_MB": "0"},
-        )
+        env = {
+            "MIN_HOST_FREE_GB": "0",
+            "MIN_GPU_FREE_MB": "0",
+            "CLAUDE_TOKEN_FILE": str(Path(account).expanduser()),
+        }
+        if run.cont_from:
+            spent = read_json(OUTPUTS / run.cont_from / "results.json") or {}
+            left = float(run.args[3]) - float(spent.get("agent_cost_usd") or 0.0)
+            command = [
+                str(SCRIPTS / "run_continue.sh"),
+                run.cont_from,
+                run.env,
+                str(run.k),
+                f"{left:.2f}",
+                run.seed,
+                "experiments/continue_notes/usage_limit.md",
+                *run.args[5:],
+            ]
+            self.start(run, command, {**env, "CONT_NAME": run.name})
+        else:
+            self.start(run, [str(SCRIPTS / "run_agent.sh"), *run.args], env)
+        self.event(f"ACCOUNT {run.name}: {account_name(account)}")
 
     def start_traces(self, run: Run) -> None:
         """Register the run, record its traces and write the motion files."""
@@ -1033,6 +1188,16 @@ class Scheduler:
             lines.append(f"USAGE LIMIT: {len(limited)} runs wait for the reset")
         if self.limits["pause"]:
             lines.append("PAUSED (limits.json): no new agent runs")
+        for account in self.limits["accounts"]:
+            until = self.blocked.get(account, [0])[0]
+            state = (
+                f"at its limit until {time.strftime('%a %b %d %H:%M', time.localtime(until))}"
+                if until > now
+                else self.account_use.get(account, "no usage reported yet")
+            )
+            lines.append(f"account {account_name(account)}: {state}")
+        if self.pick_account() is None:
+            lines.append("USAGE LIMIT: every account is at its limit; no new agent runs")
         for phase in dict.fromkeys(r.phase for r in self.runs.values()):
             runs = [r for r in self.runs.values() if r.phase == phase]
             count = Counter(
@@ -1107,6 +1272,7 @@ class Scheduler:
         free, gpu, pressure = host_free_gb(), gpu_free_mb(), cpu_pressure()
         self.protect_memory(free)
         self.check_jobs()
+        self.watch_usage()
         self.fetch_evals()
         self.defer_evals()
         self.measure(free, gpu, pressure)

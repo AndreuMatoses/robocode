@@ -151,6 +151,16 @@ nohup $E run --computer lab2 > outputs/eval_pending.log 2>&1 &
 - **Interrupted sessions:** the harness resumes a session that ended while
   background tasks ran, with the neutral note of
   `experiments/continue_notes/interrupted_subagents.md` and the remaining budget.
+- **Usage limits and accounts:** the harness does not recognize a weekly limit
+  ("resets Dec 23, 12am (UTC)"): the session ends and the unfinished policies are
+  evaluated. `scheduler.py` sees this in `run_experiment.log`, keeps the session
+  as `<run>-s<n>`, and later continues it in `outputs/<run>` (`run_continue.sh`
+  with `CONT_NAME`, the note `experiments/continue_notes/usage_limit.md`, and the
+  budget minus the cost so far). It blocks the account until the reset that the
+  stream reports. `accounts` in `limits.json` lists the token files in order (the
+  first one not at a limit is used); `account_until` ends the use of one;
+  `usage_alert` (0.9) raises an ALERT when an account has used that share of a
+  limit. `hf_dataset.py` checks uploads for every token file.
 - **Import rule:** a policy that imports outside the allowlist (including
   `__import__`) scores 0. With several policy files, the other files are still
   evaluated.
