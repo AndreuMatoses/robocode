@@ -100,7 +100,9 @@ DEFAULT_LIMITS: dict[str, Any] = {
     # Claude token files that agent runs may use, in order: a run starts with the
     # first account that is not at a usage limit.
     "accounts": ["~/.config/claude-lab/token"],
-    "usage_alert": 0.9,  # alert when an account has used this much of a limit
+    # alert when an account has used this much of a limit: one share for all, or
+    # token file -> share (the stream reports the share only from 0.75 on)
+    "usage_alert": 0.9,
     "account_until": {},  # token file -> epoch after which no new run uses it
     "agent_first": [],  # runs whose agent sessions start before all others
 }
@@ -781,7 +783,10 @@ class Scheduler:
                 f"{time.strftime('%a %b %d %H:%M', time.localtime(reset))})"
             )
             key = f"usage {account} {kind} {reset}"
-            if used >= float(self.limits["usage_alert"]) and key not in self.announced:
+            alert = self.limits["usage_alert"]
+            if isinstance(alert, dict):
+                alert = alert.get(account, 0.9)
+            if used >= float(alert) and key not in self.announced:
                 self.announced.add(key)
                 self.event(
                     f"ALERT account {account_name(account)} has used {used:.0%} of "
