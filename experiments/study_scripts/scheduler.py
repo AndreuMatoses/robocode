@@ -412,7 +412,7 @@ def rate_limited(run: Run) -> bool:
 # A usage limit that the harness does not recognize as one (it names a date, as in
 # "resets Dec 23, 12am (UTC)") ends the session, and the harness then evaluates the
 # unfinished policies as if the run were complete.
-_USAGE_STOP_RE = re.compile(r"Agent stopped \(.*hit your [\w\s-]*limit")
+_USAGE_STOP_RE = re.compile(r"Agent stopped[^(]*\(.*hit your [\w\s-]*limit")
 
 
 def stopped_by_usage_limit(run: Run) -> bool:
