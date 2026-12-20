@@ -185,6 +185,10 @@ nohup $E run --computer lab2 > outputs/eval_pending.log 2>&1 &
   sets it for all scenarios (it does not change the physics).
 - **Traces:** `record.py` uses the batch timestep (0.002 s) for batch runs; the
   CPU default (0.0005 s) breaks fast motions such as throws.
+- **Container memory:** an agent container may use at most `container_memory`
+  (limits, default 16g, no extra swap; `ROBOCODE_CONTAINER_MEMORY` of
+  `docker_sandbox.py`). Without a cap, one runaway agent script took 50 GB of host
+  memory (Dec 20).
 - **50 traces:** from Dec 19 each policy has traces of instances 0..49 (before:
   0..9). `post_runs.sh` records 50, the scheduler and `hf_dataset.py build` wait
   for 50, and `backfill_traces.py` added 10..49 to the runs finished before.

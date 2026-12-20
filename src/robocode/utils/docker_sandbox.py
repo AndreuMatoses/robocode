@@ -362,6 +362,11 @@ def _docker_run_prefix(
         *(["--gpus", "all"] if agent_gpu_enabled() else []),
         *(env_args or []),
     ]
+    # Optional: a memory cap (for example "16g", no swap beyond it), so a runaway
+    # script of the agent is stopped inside its container, not by the host.
+    memory = os.environ.get("ROBOCODE_CONTAINER_MEMORY")
+    if memory:
+        cmd += ["--memory", memory, "--memory-swap", memory]
     if map_host_gateway:
         # Reaching a host service also depends on the unconditional host /24
         # allow rule in docker/init-firewall.sh (default-deny otherwise).

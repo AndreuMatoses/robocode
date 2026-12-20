@@ -105,6 +105,7 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "usage_alert": 0.9,
     "account_until": {},  # token file -> epoch after which no new run uses it
     "agent_first": [],  # runs whose agent sessions start before all others
+    "container_memory": "16g",  # memory cap of an agent container ("" for none)
 }
 
 
@@ -1032,6 +1033,7 @@ class Scheduler:
         env = {
             "MIN_HOST_FREE_GB": "0",
             "MIN_GPU_FREE_MB": "0",
+            "ROBOCODE_CONTAINER_MEMORY": str(self.limits["container_memory"]),
             "CLAUDE_TOKEN_FILE": str(Path(account).expanduser()),
         }
         if run.cont_from:
