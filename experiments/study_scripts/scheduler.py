@@ -72,7 +72,7 @@ FETCH_S = 1800  # time between two looks for evaluations of other computers
 
 TICK_S = 20
 STAGES = ("agent", "eval", "traces", "upload")
-NUM_TRACES = 10
+NUM_TRACES = 50
 
 # Earlier mean wall times of an agent run, in hours (K -> h), for the first ETAs.
 PRIOR_HOURS = {1: 3.2, 3: 4.3, 5: 5.2, 10: 5.6}

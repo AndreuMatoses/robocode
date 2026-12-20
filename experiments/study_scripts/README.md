@@ -42,6 +42,7 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `driver.sh` | Post-process a job file's runs scenario by scenario, run their full evaluations |
 | `post_runs.sh` | Register runs, record their traces, make grid videos, queue evaluations |
 | `full_eval.sh` | Full evaluation of one finished run (100 episodes) |
+| `backfill_traces.py` | Record the trace instances that finished runs lack (the study went from 10 to 50 traces per policy), then their motion files |
 | `full_eval_worlds.sh`, `eval_worlds.py` | `full_eval.sh`, but an unstable world (NaN state) loses only its own episode, not its batch; `REDO_FROM=<results.json>` runs only the lost batches of an earlier evaluation. `scheduler.py` uses it |
 | `eval_pending.py` | Full evaluations on other computers, with the data set as the queue (see "Evaluations on other computers") |
 | `eval_queue.sh` | Run the evaluations of a queue file, a few at a time |
@@ -184,6 +185,9 @@ nohup $E run --computer lab2 > outputs/eval_pending.log 2>&1 &
   sets it for all scenarios (it does not change the physics).
 - **Traces:** `record.py` uses the batch timestep (0.002 s) for batch runs; the
   CPU default (0.0005 s) breaks fast motions such as throws.
+- **50 traces:** from Dec 19 each policy has traces of instances 0..49 (before:
+  0..9). `post_runs.sh` records 50, the scheduler and `hf_dataset.py build` wait
+  for 50, and `backfill_traces.py` added 10..49 to the runs finished before.
 - **Shell:** never edit a script or a job file while it runs (bash reads from a
   byte offset). In zsh, `set -- $var` does not split words: run such loops in
   `bash -c`. `pkill -f <text>` also matches the shell that runs it.

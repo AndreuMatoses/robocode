@@ -59,7 +59,7 @@ TOKEN_FILES = (
 )
 TABLES = ("runs", "policies", "episodes", "commits", "programs")
 SCENARIOS = Path(__file__).resolve().parent / "scenarios.txt"
-TRACE_INSTANCES = range(10)  # start layouts 0..9 of each policy (the analysis)
+TRACE_INSTANCES = range(50)  # start layouts 0..49 of each policy (the analysis)
 
 # registry method: opus55 (single runs) or opus55-div<K>[suffix]-p<i>
 REGISTRY_METHOD = re.compile(
@@ -357,7 +357,7 @@ def study_counts() -> dict[str, int | None]:
 
 def trace_dirs(seed_dir: Path, count: int | None) -> list[Path]:
     """The trace folders of the study in a recorded policy folder: the last commit,
-    instances 0..9, the study count. Missing instances are left out."""
+    instances 0..49, the study count. Missing instances are left out."""
     commits = sorted(
         (d for d in seed_dir.glob("commit*") if d.name[6:].isdigit()),
         key=lambda d: int(d.name[6:]),
