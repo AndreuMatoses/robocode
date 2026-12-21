@@ -765,6 +765,7 @@ class Scheduler:
 
     def watch_usage(self) -> None:
         """Alert when an account nears a usage limit; block one that reached it."""
+        shares: set[str] = set()  # accounts with a reported share in this tick
         for run in self.running("agent"):
             info = last_limit_event(run)
             if not info:
@@ -777,8 +778,11 @@ class Scheduler:
                 if self.blocked.get(account, [0])[0] < float(reset):
                     self.block_account(run)
                 continue
-            if used is None:
+            if used is None:  # the stream reports a share only from 0.75 on
+                if account not in shares:
+                    self.account_use[account] = "under 75% of each limit"
                 continue
+            shares.add(account)
             self.account_use[account] = (
                 f"{used:.0%} of its {kind} limit (resets "
                 f"{time.strftime('%a %b %d %H:%M', time.localtime(reset))})"
