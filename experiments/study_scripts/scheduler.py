@@ -68,6 +68,8 @@ PYTHON = str(REPO / ".venv" / "bin" / "python")
 HF = ["uv", "run", "--no-sync", "--with", "huggingface_hub", "python"]
 FETCH = [*HF, str(SCRIPTS / "eval_pending.py"), "fetch"]
 HF += [str(SCRIPTS / "hf_dataset.py")]
+# The batches of each computer have their own prefix (m1: the first computer).
+BATCH_PREFIX = os.environ.get("STUDY_BATCH_PREFIX", "m2")
 FETCH_S = 1800  # time between two looks for evaluations of other computers
 
 TICK_S = 20
@@ -105,6 +107,9 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "usage_alert": 0.9,
     "account_until": {},  # token file -> epoch after which no new run uses it
     "agent_first": [],  # runs whose agent sessions start before all others
+    # scenarios or run names that the scheduler of another computer runs: they do not
+    # start here (a run that started here already stays here)
+    "elsewhere": [],
     "container_memory": "16g",  # memory cap of an agent container ("" for none)
 }
 
@@ -625,12 +630,27 @@ class Scheduler:
         """The runs with a running job of *stage*."""
         return [r for r in self.runs.values() if r.stage == stage and r.pid]
 
+    def elsewhere(self, run: Run) -> bool:
+        """True if another computer runs *run* (see the limit ``elsewhere``)."""
+        listed = self.limits["elsewhere"]
+        return (
+            run.stage == "agent"
+            and not run.pid
+            and not run.attempts.get("agent")
+            and not run.cont_from
+            and (run.scenario in listed or run.name in listed)
+        )
+
     def waiting(self, stage: str) -> list[Run]:
         """The runs that wait for a job of *stage*, in the order of the job files.
 
         Runs that were started before (a restart) come first.
         """
-        found = [r for r in self.runs.values() if r.stage == stage and not r.pid]
+        found = [
+            r
+            for r in self.runs.values()
+            if r.stage == stage and not r.pid and not self.elsewhere(r)
+        ]
         first = self.limits["agent_first"] if stage == "agent" else []
         return sorted(
             found,
@@ -938,6 +958,8 @@ class Scheduler:
         """Report finished scenarios and phases once."""
         groups: dict[str, list[Run]] = defaultdict(list)
         for run in self.runs.values():
+            if self.elsewhere(run):
+                continue
             groups[f"{run.phase}/{run.scenario}"].append(run)
             groups[run.phase].append(run)
         for key, runs in groups.items():
@@ -1085,7 +1107,7 @@ class Scheduler:
 
     def start_upload(self, run: Run) -> None:
         """Build the batch of the run and upload it."""
-        batch = f"m2-{run.name}"
+        batch = f"{BATCH_PREFIX}-{run.name}"
         shutil.rmtree(BATCHES / batch, ignore_errors=True)  # of a failed attempt
         hf = " ".join(HF)
         mark = LOGS / f"{run.name}.uploaded"
@@ -1213,10 +1235,14 @@ class Scheduler:
             runs = [r for r in self.runs.values() if r.phase == phase]
             count = Counter(
                 (
-                    "eval later"
-                    if r.stage == "later"
-                    else r.stage
-                    + ("" if r.pid or r.stage in ("done", "failed") else " (waits)")
+                    "on another computer"
+                    if self.elsewhere(r)
+                    else (
+                        "eval later"
+                        if r.stage == "later"
+                        else r.stage
+                        + ("" if r.pid or r.stage in ("done", "failed") else " (waits)")
+                    )
                 )
                 for r in runs
             )
@@ -1293,7 +1319,10 @@ class Scheduler:
         if time.time() - self.last_status >= 55:
             self.last_status = time.time()
             self.write_status(free, gpu, pressure)
-        return any(r.stage not in ("done", "failed") for r in self.runs.values())
+        return any(
+            r.stage not in ("done", "failed") and not self.elsewhere(r)
+            for r in self.runs.values()
+        )
 
 
 def main() -> None:

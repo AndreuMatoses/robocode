@@ -179,6 +179,13 @@ nohup $E run --computer lab2 > outputs/eval_pending.log 2>&1 &
   count=... failed`). `full_eval_worlds.sh` scores only the unstable world as
   crashed. A larger constraint buffer would change the physics, so it stays as it is.
   The preliminary evaluation of an agent run still loses the whole batch.
+- **Agent runs on two computers:** both schedulers read the same job files. `elsewhere`
+  in `limits.json` lists the scenarios (or run names) that the other computer runs:
+  each run must be in the list of exactly one of the two. Set
+  `STUDY_BATCH_PREFIX` (`m3` on the second computer) for the batch names.
+- **No display:** without `DISPLAY`, `kinder` forces OSMesa, and the evaluation workers
+  crash (`EOFError`) when it is not installed. Set `DISPLAY` to any value (for example
+  `localhost:10.0`) for the scheduler and for `eval_pending.py`.
 - **Replacing a result:** `hf_dataset.py build --replace --batch <same batch>` builds
   a run that the Hub has already; the upload overwrites the files of the batch.
 - **Contact buffer:** Rearrange3D needs `batch_env.nconmax=512`; `full_eval.sh`
