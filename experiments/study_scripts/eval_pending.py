@@ -59,7 +59,7 @@ from hf_dataset import (  # type: ignore[import-not-found]  # noqa: E402
     REPO,
     SCENARIOS,
     SKIP_NAMES,
-    TOKEN_FILE,
+    TOKEN_FILES,
     Secrets,
     _copy_tree,
     _read_secret,
@@ -85,9 +85,10 @@ class EvalSecrets(Secrets):
 
     def __init__(self) -> None:  # pylint: disable=super-init-not-called
         self.eval_seed = _read_secret(EVAL_SEED_FILE)
-        has_token = TOKEN_FILE.expanduser().exists()
         # without a token, search for the prefix of every Claude token
-        self.token = _read_secret(TOKEN_FILE) if has_token else "sk-ant-"
+        self.tokens = {
+            _read_secret(p) for p in TOKEN_FILES if p.expanduser().exists()
+        } or {"sk-ant-"}
         self.batch_seeds: set[str] = set()
         self._cache = None
 
