@@ -63,8 +63,10 @@ from hf_dataset import (  # type: ignore[import-not-found]  # noqa: E402
     Secrets,
     _copy_tree,
     _read_secret,
+    cached_download,
     collect_batch_seeds,
     eval_finished,
+    hub_files,
     scrub_tree,
     verify_tree,
 )
@@ -105,16 +107,14 @@ class Hub:
 
         self.api = HfApi()
         self.sha = ""
-        self.files: set[str] = set()
+        self.files: dict[str, str] = {}
         self.runs = pd.DataFrame()
         self.refresh()
 
     def refresh(self) -> None:
-        """Read the newest commit."""
+        """Read the newest commit (``files``: only the folders that the queue needs)."""
         self.sha = self.api.dataset_info(HF_REPO).sha
-        self.files = set(
-            self.api.list_repo_files(HF_REPO, repo_type="dataset", revision=self.sha)
-        )
+        self.files = hub_files(("claims", "evals", "data"), self.sha)
         tables = [f for f in self.files if f.startswith("data/runs/")]
         self.runs = pd.concat(
             [pd.read_parquet(self.download(f)) for f in sorted(tables)],
@@ -123,6 +123,8 @@ class Hub:
 
     def download(self, name: str) -> Path:
         """The local copy of a file of this commit."""
+        if name in self.files and name.startswith(("claims/", "data/")):
+            return cached_download(name, self.files[name], self.sha)
         # pylint: disable-next=import-outside-toplevel,import-error
         from huggingface_hub import hf_hub_download
 

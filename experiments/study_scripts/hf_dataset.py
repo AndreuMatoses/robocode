@@ -49,6 +49,8 @@ REGISTRY = REPO / "outputs" / "local_runs_data" / "data"
 TRACES = REPO / "outputs" / "strategy_traces_local"
 OUT = REPO / "outputs" / "hf_dataset"
 HF_REPO = "andreu-collabs/diverse-strategies-gentamp"
+# copies of small files of the data set, by blob id
+BLOB_CACHE = Path("~/.cache/robocode-hf-blobs").expanduser()
 EVAL_SEED_FILE = Path(os.environ.get("EVAL_SEED_FILE", "~/.config/robocode/eval_seed"))
 TOKEN_FILE = Path(os.environ.get("CLAUDE_TOKEN_FILE", "~/.config/claude-lab/token"))
 # Every Claude account that agent runs may use: no upload may contain any of them.
@@ -644,28 +646,68 @@ def registry_runs() -> list[tuple[Path, str, str, int]]:
     return sorted(seen.values(), key=lambda r: (r[2], r[1], r[3]))
 
 
+def hub_files(folders: tuple[str, ...], revision: str | None = None) -> dict[str, str]:
+    """The files of some folders of the data set, with their blob ids.
+
+    A list of the whole data set needs one request for each 1000 files, and almost all
+    files are traces. A folder that does not exist has no files."""
+    # not a dependency of robocode: run with `uv run --with huggingface_hub`
+    # pylint: disable=import-outside-toplevel,import-error
+    from huggingface_hub import HfApi, RepoFile  # type: ignore[import-not-found]
+    from huggingface_hub.errors import (  # type: ignore[import-not-found]
+        EntryNotFoundError,
+    )
+
+    api, out = HfApi(), {}
+    for folder in folders:
+        try:
+            for item in api.list_repo_tree(
+                HF_REPO, folder, recursive=True, revision=revision, repo_type="dataset"
+            ):
+                if isinstance(item, RepoFile):
+                    out[item.path] = item.blob_id
+        except EntryNotFoundError:
+            continue
+    return out
+
+
+def cached_download(name: str, blob_id: str, revision: str | None = None) -> Path:
+    """A local copy of a file of the data set, by its content: a file that did not
+    change since an earlier commit needs no request."""
+    # pylint: disable-next=import-outside-toplevel,import-error
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    path = BLOB_CACHE / f"{blob_id}{Path(name).suffix}"
+    if not path.exists():
+        got = hf_hub_download(HF_REPO, name, repo_type="dataset", revision=revision)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(f"{path.name}.{os.getpid()}")
+        shutil.copyfile(got, part)
+        part.replace(path)  # several processes may do this at the same time
+    return path
+
+
 def remote_tables() -> dict[str, pd.DataFrame]:
     """The ``runs`` and ``policies`` tables of the data set on the Hub (empty if the
     data set does not exist yet)."""
-    # not a dependency of robocode: run with `uv run --with huggingface_hub`
     # pylint: disable-next=import-outside-toplevel,import-error
-    from huggingface_hub import HfApi, hf_hub_download  # type: ignore[import-not-found]
+    from huggingface_hub import HfApi  # type: ignore[import-not-found]
 
     # pylint: disable-next=import-outside-toplevel,import-error
     from huggingface_hub.errors import (  # type: ignore[import-not-found]
         RepositoryNotFoundError,
     )
 
-    api = HfApi()
     try:
-        files = api.list_repo_files(HF_REPO, repo_type="dataset")
+        sha = HfApi().dataset_info(HF_REPO).sha
     except RepositoryNotFoundError:
         return {}
+    files = hub_files(("data/runs", "data/policies"), sha)
     out: dict[str, pd.DataFrame] = {}
     for table in ("runs", "policies"):
         parts = [
-            pd.read_parquet(hf_hub_download(HF_REPO, f, repo_type="dataset"))
-            for f in files
+            pd.read_parquet(cached_download(f, blob, sha))
+            for f, blob in sorted(files.items())
             if f.startswith(f"data/{table}/") and f.endswith(".parquet")
         ]
         if parts:
