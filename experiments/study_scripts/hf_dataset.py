@@ -688,8 +688,11 @@ def cached_download(name: str, blob_id: str, revision: str | None = None) -> Pat
 
 
 def remote_tables() -> dict[str, pd.DataFrame]:
-    """The ``runs`` and ``policies`` tables of the data set on the Hub (empty if the
-    data set does not exist yet)."""
+    """The ``runs`` and ``policies`` tables of the data set on the Hub.
+
+    The Hub calls a private data set "not found" when the login is missing. That must
+    not look like an empty data set, so this stops, except with ``HF_NEW_DATASET=1``
+    (the first upload of a new data set)."""
     # pylint: disable-next=import-outside-toplevel,import-error
     from huggingface_hub import HfApi  # type: ignore[import-not-found]
 
@@ -700,8 +703,13 @@ def remote_tables() -> dict[str, pd.DataFrame]:
 
     try:
         sha = HfApi().dataset_info(HF_REPO).sha
-    except RepositoryNotFoundError:
-        return {}
+    except RepositoryNotFoundError as err:
+        if os.environ.get("HF_NEW_DATASET") == "1":
+            return {}
+        raise SystemExit(
+            f"{HF_REPO} not found: is this computer logged in to Hugging Face with "
+            "access to it? (HF_NEW_DATASET=1 for a data set that does not exist yet)"
+        ) from err
     files = hub_files(("data/runs", "data/policies"), sha)
     out: dict[str, pd.DataFrame] = {}
     for table in ("runs", "policies"):
