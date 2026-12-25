@@ -468,13 +468,13 @@ def claude_broker(tmp_path: Path, monkeypatch):
         yield path, requests
 
 
-def _claude_post(address, betas):
+def _claude_post(address, betas, path="/v1/messages?beta=true"):
     conn = _UnixHTTP(str(address))
     headers = {"anthropic-beta": betas} if betas is not None else {}
     cache = {"type": "ephemeral", "ttl": "1h"}
     text = [{"type": "text", "text": "hi", "cache_control": cache}]
     body = {"model": "m", "messages": [{"role": "user", "content": text}]}
-    conn.request("POST", "/v1/messages?beta=true", json.dumps(body), headers)
+    conn.request("POST", path, json.dumps(body), headers)
     response = conn.getresponse()
     result = response.status, dict(response.getheaders()), response.read()
     conn.close()
@@ -496,6 +496,15 @@ def test_claude_features_and_cache_reach_the_provider(claude_broker):
     assert headers["retry-after"] == "7"
     assert headers["anthropic-ratelimit-unified-reset"] == "123"
     assert "Set-Cookie" not in headers
+
+
+def test_claude_token_counting_passes(claude_broker):
+    """The CLI counts the tokens of large files at its own endpoint."""
+    address, requests = claude_broker
+    asked = "claude-code-20250219,token-counting-2024-11-01"
+    path = "/v1/messages/count_tokens?beta=true"
+    assert _claude_post(address, asked, path)[0] == 200
+    assert "token-counting-2024-11-01" in requests[0][1]["anthropic-beta"]
 
 
 def test_claude_request_without_betas_keeps_the_broker_list(claude_broker):

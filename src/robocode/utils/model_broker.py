@@ -56,6 +56,7 @@ CLAUDE_BETAS = frozenset(
         "thinking-display-updates-2026-08-18",
         "extended-cache-ttl-2025-04-11",
         "cache-diagnosis-2026-04-07",
+        "token-counting-2024-11-01",  # /v1/messages/count_tokens
     }
 )
 # Response headers that Claude Code reads for retries and usage limits.
