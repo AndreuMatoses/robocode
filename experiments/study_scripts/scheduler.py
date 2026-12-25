@@ -654,7 +654,10 @@ class Scheduler:
         first = self.limits["agent_first"] if stage == "agent" else []
         return sorted(
             found,
-            key=lambda r: (0 if r.name in first else 1, 0 if r.attempts.get(stage) else 1),
+            key=lambda r: (
+                0 if r.name in first else 1,
+                0 if r.attempts.get(stage) else 1,
+            ),
         )
 
     def end_stage(self, run: Run, next_stage: str) -> None:
@@ -1112,11 +1115,15 @@ class Scheduler:
         hf = " ".join(HF)
         mark = LOGS / f"{run.name}.uploaded"
         mark.unlink(missing_ok=True)
-        replace = " --replace" if run.replace else ""
+        # a failed upload can have reached the Hub in part: a second try replaces it
+        again = run.replace or run.attempts.get("upload", 0) > 0
+        replace = " --replace" if again else ""
         replace += " --pending" if eval_problem(run) else ""
         script = (
             f"set -e; {hf} build --batch {batch}{replace} --runs {run.name}; "
-            f"{hf} upload --batch {batch}; touch {mark}"
+            # the Hub refuses a commit while another computer commits (409)
+            f"for try in 1 2 3 4 5; do if {hf} upload --batch {batch}; "
+            f"then touch {mark}; break; fi; sleep 60; done; test -e {mark}"
         )
         self.start(run, ["bash", "-c", script])
 
@@ -1230,7 +1237,9 @@ class Scheduler:
             )
             lines.append(f"account {account_name(account)}: {state}")
         if self.pick_account() is None:
-            lines.append("USAGE LIMIT: every account is at its limit; no new agent runs")
+            lines.append(
+                "USAGE LIMIT: every account is at its limit; no new agent runs"
+            )
         for phase in dict.fromkeys(r.phase for r in self.runs.values()):
             runs = [r for r in self.runs.values() if r.phase == phase]
             count = Counter(
