@@ -35,6 +35,33 @@ MAX_BODY = 32 * 1024 * 1024
 MODEL_PORT = 18080
 BROKER_DIR = "/run/robocode-broker"
 
+# Feature headers that Claude Code sends with an inference request. They select
+# client-side features and caching; the body check still refuses server-side tools
+# and remote content. A new CLI version may need more names here: an unknown one is
+# refused by name, because a silent change of features makes runs incomparable.
+CLAUDE_BETAS = frozenset(
+    {
+        "claude-code-20250219",
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "per-turn-control-2026-07-01",
+        "mid-conversation-tool-changes-2026-07-01",
+        "tool-provenance-2026-10-26",
+        "thinking-token-count-2026-05-13",
+        "mid-conversation-system-clear-at-2026-08-21",
+        "effort-2025-11-24",
+        "thinking-binding-controls-2026-08-01",
+        "thinking-display-updates-2026-08-18",
+        "extended-cache-ttl-2025-04-11",
+        "cache-diagnosis-2026-04-07",
+    }
+)
+# Response headers that Claude Code reads for retries and usage limits.
+CLAUDE_RESPONSE_HEADERS = ("retry-after", "x-should-retry", "request-id")
+CLAUDE_RESPONSE_PREFIX = "anthropic-ratelimit-"
+
 
 class BrokerPolicyError(ValueError):
     """A request is outside the explicitly supported inference protocol."""
@@ -148,6 +175,20 @@ def _openai_tools(tools: Any) -> None:
                 raise BrokerPolicyError("unsupported custom tool fields")
         else:
             raise BrokerPolicyError("server-side tools are forbidden")
+
+
+def merge_betas(fixed: str, requested: list[str]) -> str:
+    """The beta header for the provider: the broker's own names, then the names that
+    the CLI asks for. Unknown names are refused."""
+    names = [n.strip() for n in fixed.split(",") if n.strip()]
+    for name in (n.strip() for value in requested for n in value.split(",")):
+        if not name:
+            continue
+        if name not in CLAUDE_BETAS:
+            raise BrokerPolicyError(f"unsupported beta feature: {name[:80]!r}")
+        if name not in names:
+            names.append(name)
+    return ",".join(names)
 
 
 def validate_request(protocol: str, path: str, raw: bytes) -> dict[str, Any]:
@@ -433,6 +474,13 @@ class _Handler(BaseHTTPRequestHandler):
                 ):
                     raise BrokerPolicyError("single UUID session-id required")
                 session_headers["session-id"] = session_ids[0]
+            if provider.protocol == "messages":
+                betas = merge_betas(
+                    provider.headers.get("anthropic-beta", ""),
+                    self.headers.get_all("anthropic-beta", []),
+                )
+                if betas:
+                    session_headers["anthropic-beta"] = betas
             # The ChatGPT Codex endpoint only accepts streaming, unstored inference.
             if provider.protocol == "responses":
                 data["store"] = False
@@ -475,6 +523,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(
                 "Content-Type", response.getheader("Content-Type", "application/json")
             )
+            if provider.protocol == "messages":
+                for name, value in response.getheaders():
+                    if name.lower() in CLAUDE_RESPONSE_HEADERS or (
+                        name.lower().startswith(CLAUDE_RESPONSE_PREFIX)
+                    ):
+                        self.send_header(name, value)
             self.send_header("Connection", "close")
             self.end_headers()
             started = True

@@ -34,6 +34,11 @@ connections needed for experiments:
   CONNECT, redirects, hosted web/MCP tools, remote content references, and unsupported
   operations. Client-side tool definitions and inline raster images are supported.
   Logs contain endpoint/status/rejection information, not request bodies or tokens.
+  For Claude it forwards the CLI's own feature list (`anthropic-beta`, known names
+  only; `CLAUDE_BETAS`) and returns the usage-limit and retry headers. An unknown
+  feature is refused by name: after a CLI update, look at `broker.jsonl` and extend
+  the list. With a subscription token on the host, the container gets an inert token
+  of the same kind, because Claude Code asks for the 1-hour prompt cache only then.
 - The **environment relay** reaches one host port selected by trusted launcher
   configuration (`env_server_port`). It supports the existing reset/step/render
   protocol. Agent-writable `env_spaces.json` cannot select a new host destination.
