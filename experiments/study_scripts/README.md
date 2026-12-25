@@ -28,6 +28,11 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 - Humanoid (Sprout) runs: the vendor model in
   `third-party/kindergarden/src/kinder/envs/dynamic3d/models/fauna_sprout/`
   (not distributed; see `third-party/kindergarden/docs/sprout.md`).
+- Cupboard runs and evaluations: the `mimiclabs-lab2` scene. Its meshes and textures
+  are not in git; `third-party/kindergarden/scripts/download_mimiclabs_assets.py` gets
+  them. The other Phase B scenarios use the plain scene.
+- A Slurm job sees all threads of the node in `os.cpu_count()`: for K > 1 set
+  `batch_env.policy_workers=8`, or an evaluation starts 5 x K policy processes.
 - `python experiments/study_scripts/batch_check.py <config> ...` makes a small batch
   for each evaluation count of a scenario: run it once before the first runs.
 
