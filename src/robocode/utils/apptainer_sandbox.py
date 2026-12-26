@@ -255,9 +255,14 @@ def _isolated_transport(
 
 
 def _model_client(
-    backend_name: str, agent_cmd: list[str]
+    backend_name: str, agent_cmd: list[str], *, claude_oauth: bool = False
 ) -> tuple[list[str], dict[str, str]]:
-    """Point a CLI at the local broker using inert tokens; never load real auth."""
+    """Point a CLI at the local broker using inert tokens; never load real auth.
+
+    With *claude_oauth* (the host uses a subscription token) the inert token goes into
+    ``CLAUDE_CODE_OAUTH_TOKEN``, as in the Docker backend: Claude Code asks for the
+    1-hour prompt cache only with that kind of login, else the cache lasts 5 minutes.
+    """
     agent_cmd = list(agent_cmd)
     local_token = "local-broker-no-provider-secret"
     client_env = {
@@ -269,7 +274,11 @@ def _model_client(
         client_env.update(
             {
                 "APPTAINERENV_ANTHROPIC_BASE_URL": f"http://127.0.0.1:{MODEL_PORT}",
-                "APPTAINERENV_ANTHROPIC_AUTH_TOKEN": local_token,
+                (
+                    "APPTAINERENV_CLAUDE_CODE_OAUTH_TOKEN"
+                    if claude_oauth
+                    else "APPTAINERENV_ANTHROPIC_AUTH_TOKEN"
+                ): local_token,
                 "APPTAINERENV_CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             }
         )
@@ -372,7 +381,12 @@ async def run_agent_in_apptainer_sandbox(
             mcp_transport="http",
             mcp_port=mcp_port,
         )
-        agent_cmd, client_env = _model_client(backend_name, agent_cmd)
+        agent_cmd, client_env = _model_client(
+            backend_name,
+            agent_cmd,
+            claude_oauth=provider.protocol == "messages"
+            and "Authorization" in provider.headers,
+        )
         # Start and health-check the render server before the CLI (same wrapper
         # as docker) so its tools are connected on the agent's first turn.
         if config.mcp_tools:

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from robocode.utils.apptainer_sandbox import _model_client
 from robocode.utils.model_broker import (
     BrokerPolicyError,
     BrokerUpstream,
@@ -423,3 +424,109 @@ def test_api_key_transport_does_not_gain_session_header(broker):
     assert conn.getresponse().status == 200
     conn.close()
     assert "session-id" not in requests[0][3]
+
+
+class _ClaudeResponse(_Response):
+    def getheaders(self):
+        """Limits and retry hints, plus a header that the CLI does not need."""
+        return [
+            ("Content-Type", "text/event-stream"),
+            ("retry-after", "7"),
+            ("anthropic-ratelimit-unified-reset", "123"),
+            ("Set-Cookie", "secret=1"),
+        ]
+
+
+@pytest.fixture
+def claude_broker(tmp_path: Path, monkeypatch):
+    """The broker with a fake Claude upstream and a subscription token."""
+    requests = []
+
+    class Connection:
+        """Record upstream operations without performing network I/O."""
+
+        def __init__(self, host, **_kwargs):
+            assert host == "api.anthropic.com"
+
+        def request(self, _method, _path, body, headers):
+            """Record exactly what would be sent to the provider."""
+            requests.append((json.loads(body), headers))
+
+        def getresponse(self):
+            """Return a short stream with headers."""
+            return _ClaudeResponse(b"data: {}\n\n")
+
+        def close(self):
+            """No real upstream connection needs closing."""
+
+    monkeypatch.setattr(
+        "robocode.utils.model_broker.http.client.HTTPSConnection", Connection
+    )
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "host-only-test-secret")
+    provider = load_broker_upstream("claude")
+    with model_broker(tmp_path, provider, tmp_path / "audit.jsonl") as path:
+        yield path, requests
+
+
+def _claude_post(address, betas, path="/v1/messages?beta=true"):
+    conn = _UnixHTTP(str(address))
+    headers = {"anthropic-beta": betas} if betas is not None else {}
+    cache = {"type": "ephemeral", "ttl": "1h"}
+    text = [{"type": "text", "text": "hi", "cache_control": cache}]
+    body = {"model": "m", "messages": [{"role": "user", "content": text}]}
+    conn.request("POST", path, json.dumps(body), headers)
+    response = conn.getresponse()
+    result = response.status, dict(response.getheaders()), response.read()
+    conn.close()
+    return result
+
+
+def test_claude_features_and_cache_reach_the_provider(claude_broker):
+    """The CLI's own feature list is kept, once each, next to the broker's."""
+    address, requests = claude_broker
+    asked = "claude-code-20250219,oauth-2025-04-20,extended-cache-ttl-2025-04-11"
+    status, headers, _ = _claude_post(address, asked)
+    assert status == 200
+    body, sent = requests[0]
+    names = sent["anthropic-beta"].split(",")
+    assert set(asked.split(",")) <= set(names) and len(names) == len(set(names))
+    assert sent["Authorization"] == "Bearer host-only-test-secret"
+    assert body["messages"][0]["content"][0]["cache_control"]["ttl"] == "1h"
+    # usage limits and retry hints come back, other headers do not
+    assert headers["retry-after"] == "7"
+    assert headers["anthropic-ratelimit-unified-reset"] == "123"
+    assert "Set-Cookie" not in headers
+
+
+def test_claude_token_counting_passes(claude_broker):
+    """The CLI counts the tokens of large files at its own endpoint."""
+    address, requests = claude_broker
+    asked = "claude-code-20250219,token-counting-2024-11-01"
+    path = "/v1/messages/count_tokens?beta=true"
+    assert _claude_post(address, asked, path)[0] == 200
+    assert "token-counting-2024-11-01" in requests[0][1]["anthropic-beta"]
+
+
+def test_claude_request_without_betas_keeps_the_broker_list(claude_broker):
+    """The broker's own names are always sent."""
+    address, requests = claude_broker
+    assert _claude_post(address, None)[0] == 200
+    assert "oauth-2025-04-20" in requests[0][1]["anthropic-beta"]
+
+
+@pytest.mark.parametrize("beta", ["files-api-2025-04-14", "mcp-client-2025-04-04"])
+def test_unknown_claude_beta_is_refused_by_name(claude_broker, beta):
+    """An unknown feature stops the request and is named in the audit log."""
+    address, requests = claude_broker
+    status, _, body = _claude_post(address, "claude-code-20250219," + beta)
+    assert status == 403 and beta.encode() in body
+    assert not requests
+    assert beta in (address.parent / "audit.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("oauth", [True, False])
+def test_claude_login_kind_matches_the_host(oauth):
+    """A subscription login on the host gives the container the same kind."""
+    _, env = _model_client("claude", ["claude"], claude_oauth=oauth)
+    assert ("APPTAINERENV_CLAUDE_CODE_OAUTH_TOKEN" in env) is oauth
+    assert ("APPTAINERENV_ANTHROPIC_AUTH_TOKEN" in env) is not oauth
