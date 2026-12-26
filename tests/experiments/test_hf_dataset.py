@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -80,3 +81,32 @@ def test_policy_ids(hf) -> None:
     assert hf.policy_index("approach_7.py") == 7
     assert hf.policy_id("opus55/x/seed42", 1, 1) == "opus55/x/seed42"
     assert hf.policy_id("opus55-div3/x/seed42", 3, 2) == "opus55-div3/x/seed42-p2"
+
+
+def test_pack_traces(hf, tmp_path) -> None:
+    """One archive for each run; it unpacks to the trace folders, and verify reads it."""
+    root, run = tmp_path / "traces", "opus55-div2/env3d/seed42"
+    for pid in (f"{run}-p1", f"{run}-p2", "opus55/env3d/seed42"):
+        for k in (0, 1):
+            folder = root / pid / "commit7" / f"inst{k}_count3"
+            folder.mkdir(parents=True)
+            (folder / "trace.npz").write_bytes(pid.encode() + bytes([k]))
+            (folder / "meta.json").write_text(json.dumps({"instance_seed": k}))
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*.*")}
+    single = ["opus55/env3d/seed42"]
+    hf.pack_traces(root, {run: [f"{run}-p1", f"{run}-p2"], single[0]: single})
+    archives = sorted(p for p in root.rglob("*") if p.is_file())
+    assert {p.relative_to(root).as_posix() for p in archives} == {
+        "opus55-div2/env3d/seed42.zip",
+        "opus55/env3d/seed42.zip",
+    }
+    for path in archives:
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(tmp_path / "out")
+    out = tmp_path / "out"
+    assert before == {p.relative_to(out): p.read_bytes() for p in out.rglob("*.*")}
+
+    secrets = hf.Secrets()
+    assert hf.verify_tree(root, secrets) == []
+    hf.write_trace_zip(root / "x.zip", [("a/meta.json", b'{"s": 8675309}')])
+    assert hf.verify_tree(root, secrets) == [f"{root / 'x.zip'}:a/meta.json (seed)"]

@@ -11,7 +11,7 @@ writes a batch to ``outputs/hf_dataset/<name>/``, in the layout of the data set:
     README.md                                   the data set card (all batches)
     data/<table>/<batch>.parquet                the tables (runs, policies, ...)
     runs/<method_id>/<env>/seed<N>.tar.gz       the run folder (see the card)
-    traces/<policy_id>/...                      the recorded traces of the policy
+    traces/<run_id>.zip                         the recorded traces of the run's policies
     traces/_scenarios/<env>/...                 the start layouts of the traces
 
 A batch has only the runs that are not in the data set yet and that have a complete
@@ -38,6 +38,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -324,7 +325,7 @@ def scrub_tree(root: Path, secrets: Secrets) -> None:
 
 
 def verify_tree(root: Path, secrets: Secrets) -> list[str]:
-    """Files under *root* that hold a secret (tar files are opened)."""
+    """Files under *root* that hold a secret (tar and zip files are opened)."""
     bad: list[str] = []
     for path in root.rglob("*"):
         if not path.is_file() or path.is_symlink():
@@ -337,6 +338,12 @@ def verify_tree(root: Path, secrets: Secrets) -> list[str]:
                         kind = secrets.find(data.read()) if data else None
                         if kind:
                             bad.append(f"{path}:{member.name} ({kind})")
+        elif path.suffix == ".zip":
+            with zipfile.ZipFile(path) as archive:
+                for name in archive.namelist():
+                    kind = secrets.find(archive.read(name))
+                    if kind:
+                        bad.append(f"{path}:{name} ({kind})")
         else:
             kind = secrets.find(path.read_bytes())
             if kind:
@@ -369,6 +376,39 @@ def trace_dirs(seed_dir: Path, count: int | None) -> list[Path]:
     suffix = "" if count is None else f"_count{count}"
     found = [commits[-1] / f"inst{k}{suffix}" for k in TRACE_INSTANCES]
     return [d for d in found if (d / "meta.json").exists()]
+
+
+def write_trace_zip(target: Path, files: Iterable[tuple[str, bytes]]) -> None:
+    """Write the traces of one run. The names in the archive start with the policy id
+    (``<policy_id>/commit<n>/inst<k>.../trace.npz``), so all archives unpack into one
+    folder. ``.npz`` files are compressed already and are stored as they are. The same
+    files always give the same archive."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
+    with zipfile.ZipFile(part, "w") as archive:
+        for name, data in sorted(files):
+            info = zipfile.ZipInfo(name)  # a fixed date: 1980-01-01
+            info.external_attr = 0o644 << 16
+            stored = name.endswith(".npz")
+            info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+            archive.writestr(info, data)
+    part.replace(target)
+
+
+def pack_traces(root: Path, policies: dict[str, list[str]]) -> None:
+    """Replace the trace folders ``<root>/<policy_id>/`` by one ``<root>/<run_id>.zip``
+    for each run. *policies* has the policy ids of each run."""
+    for run_id, pids in policies.items():
+        folders = [root / pid for pid in pids if (root / pid).is_dir()]
+        if not folders:
+            continue
+        paths = [p for d in folders for p in d.rglob("*") if p.is_file()]
+        write_trace_zip(
+            root / f"{run_id}.zip",
+            ((p.relative_to(root).as_posix(), p.read_bytes()) for p in paths),
+        )
+        for folder in folders:
+            shutil.rmtree(folder)
 
 
 def eval_finished(results: dict[str, Any] | None) -> bool:
@@ -787,9 +827,24 @@ the run ID for one policy, and `<run_id>-p<i>` for `approach_<i>.py` of K polici
   `sandbox/` and `sandbox.bundle` (its git history), `policy_history/` (a video of
   each commit), logs, `.hydra/`, `fulleval/` (the full evaluation), and when
   present `other_evals/` and `previous_sessions/` (a continued run).
-- `traces/<policy_id>/commit<n>/inst<k>[_count<c>]/`: an episode of the final policy
-  (commit n) on start layout k with c objects: states, actions, contacts. Time step
-  0.002 s, as in the agent runs. `traces/_scenarios/` has the start layouts.
+- `traces/<run_id>.zip`: the recorded episodes of all policies of the run. In it,
+  `<policy_id>/commit<n>/inst<k>[_count<c>]/` is an episode of the final policy
+  (commit n) on start layout k (0 to 49) with c objects: `trace.npz` (states, actions,
+  contacts), `motion.npz` (positions of the bodies) and `meta.json`. Time step 0.002 s,
+  as in the agent runs. `traces/_scenarios/` has the start layouts.
+
+All trace archives unpack into one folder, for example:
+
+```python
+from pathlib import Path
+from zipfile import ZipFile
+from huggingface_hub import snapshot_download
+
+root = Path(snapshot_download("andreu-collabs/diverse-strategies-gentamp",
+                              repo_type="dataset", allow_patterns="traces/*"))
+for file in root.glob("traces/*/*/*.zip"):
+    ZipFile(file).extractall("traces")  # traces/<policy_id>/commit<n>/inst<k>/...
+```
 
 ## Evaluation
 
@@ -951,6 +1006,10 @@ def build(
             if src.is_dir() and not dst.exists():
                 shutil.copytree(src, dst)
         scrub_tree(out / "traces", secrets)
+        of_run: dict[str, list[str]] = {}
+        for pid, row in policy_ids.items():
+            of_run.setdefault(row["run_id"], []).append(pid)
+        pack_traces(out / "traces", of_run)
 
     for table, rows in tables.items():
         if not rows:

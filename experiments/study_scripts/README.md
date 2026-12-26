@@ -57,6 +57,7 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `interrupted_sessions.py` | Find sessions that ended while background tasks ran |
 | `cpu_dt_check.py` | Run a registered policy on the CPU at a chosen physics timestep |
 | `hf_dataset.py` | Build a batch of runs for the Hugging Face data set, and upload it |
+| `repack_dataset.py` | Merge the table files of all batches on the Hub into one file for each table |
 | `patch_dynamic_os_import.py` | The verified harness patch of `__import__("os")` (used once, ScoopPour3D K=9) |
 
 ## A phase of runs
@@ -110,6 +111,11 @@ $H upload --batch m2-2026-12-20
   `outputs/hf_dataset/<batch>/`. It removes the eval seed and the batch seeds that
   come from it. Then it searches the batch for them and for the Claude token, and
   it stops if it finds one. `upload` does the same check again.
+- The Hub limits the number of requests, so the data set has few files: one archive of
+  the run (`runs/<run_id>.tar.gz`) and one of its traces (`traces/<run_id>.zip`). All
+  trace archives unpack into one folder: `traces/<policy_id>/commit<n>/inst<k>...`.
+  When a study is complete, `repack_dataset.py` merges its table files. Revisions
+  before Dec 26 2026 have each trace file on its own (261,000 files).
 - The analysis project (`strategy_diversity`) downloads a pinned revision of the
   data set; after an upload, tell it the new commit.
 - Special runs get a `note` in the `runs` table (`NOTES` in the script for a run
@@ -192,7 +198,8 @@ nohup $E run --computer lab2 > outputs/eval_pending.log 2>&1 &
   crash (`EOFError`) when it is not installed. Set `DISPLAY` to any value (for example
   `localhost:10.0`) for the scheduler and for `eval_pending.py`.
 - **Replacing a result:** `hf_dataset.py build --replace --batch <same batch>` builds
-  a run that the Hub has already; the upload overwrites the files of the batch.
+  a run that the Hub has already; the upload overwrites the files of the batch. This
+  does not work for a batch whose tables were merged (`repack_dataset.py`).
 - **Contact buffer:** Rearrange3D needs `batch_env.nconmax=512`; `full_eval.sh`
   sets it for all scenarios (it does not change the physics).
 - **Traces:** `record.py` uses the batch timestep (0.002 s) for batch runs; the

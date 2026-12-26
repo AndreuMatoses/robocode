@@ -58,6 +58,11 @@ def hub_state() -> tuple[dict[str, set[int]], dict[str, set[str]], list[dict]]:
     api = HfApi()
     sha = api.dataset_info(HF_REPO).sha
     files = api.list_repo_files(HF_REPO, repo_type="dataset", revision=sha)
+    if any(f.startswith("traces/") and f.endswith(".zip") for f in files):
+        raise SystemExit(
+            "the data set now has one trace archive per run (traces/<run_id>.zip); "
+            "this script knows only the loose trace files from before Dec 26 2026"
+        )
     insts: dict[str, set[int]] = defaultdict(set)
     commits: dict[str, set[str]] = defaultdict(set)
     for name in files:
