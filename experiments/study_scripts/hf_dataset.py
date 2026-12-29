@@ -83,6 +83,9 @@ CODEX_FILES = tuple(
             for name in ("auth.json", "api_key")
         }
         | {Path("~/.codex/auth.json")}
+        # further accounts of codex_login.sh (CODEX_ACCOUNT_FILE)
+        | set(Path("~/.config").expanduser().glob("codex-*/auth.json"))
+        | set(Path("~/.config").expanduser().glob("codex-*/api_key"))
     )
 )
 # OpenAI keys and login tokens of any account (a login gets new tokens over time)
