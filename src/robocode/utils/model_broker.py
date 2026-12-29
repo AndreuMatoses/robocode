@@ -12,6 +12,7 @@ import binascii
 import http.client
 import json
 import os
+import re
 import socketserver
 import ssl
 import threading
@@ -62,6 +63,12 @@ CLAUDE_BETAS = frozenset(
 # Response headers that Claude Code reads for retries and usage limits.
 CLAUDE_RESPONSE_HEADERS = ("retry-after", "x-should-retry", "request-id")
 CLAUDE_RESPONSE_PREFIX = "anthropic-ratelimit-"
+# Response headers from which Codex reads the usage of the account.
+CODEX_RESPONSE_PREFIX = "x-codex-"
+# The CLI marks requests that carry their tools in the input. Only this value.
+CODEX_LITE_HEADER = "x-openai-internal-codex-responses-lite"
+# The ChatGPT endpoint refuses new models for an unknown or old CLI version.
+_CODEX_AGENT_RE = re.compile(r"codex_[a-z_]+/(\d{1,4}\.\d{1,4}\.\d{1,4})[ ]")
 
 
 class BrokerPolicyError(ValueError):
@@ -475,6 +482,12 @@ class _Handler(BaseHTTPRequestHandler):
                 ):
                     raise BrokerPolicyError("single UUID session-id required")
                 session_headers["session-id"] = session_ids[0]
+            if provider.protocol == "responses":
+                if self.headers.get_all(CODEX_LITE_HEADER, []) == ["true"]:
+                    session_headers[CODEX_LITE_HEADER] = "true"
+                agent = _CODEX_AGENT_RE.match(self.headers.get("User-Agent", ""))
+                if provider.chatgpt and agent:
+                    session_headers["version"] = agent.group(1)
             if provider.protocol == "messages":
                 betas = merge_betas(
                     provider.headers.get("anthropic-beta", ""),
@@ -529,6 +542,10 @@ class _Handler(BaseHTTPRequestHandler):
                     if name.lower() in CLAUDE_RESPONSE_HEADERS or (
                         name.lower().startswith(CLAUDE_RESPONSE_PREFIX)
                     ):
+                        self.send_header(name, value)
+            elif provider.chatgpt:
+                for name, value in response.getheaders():
+                    if name.lower().startswith(CODEX_RESPONSE_PREFIX):
                         self.send_header(name, value)
             self.send_header("Connection", "close")
             self.end_headers()

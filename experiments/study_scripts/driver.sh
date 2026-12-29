@@ -28,8 +28,8 @@ while read -r -a job; do
   [[ "${job[0]}" == \#* ]] && continue
   label="${job[1]}"; k="${job[2]}"; seed="${job[4]}"
   scen="${label%-single}"; scen="${scen%-diverse*}"
-  if [ "$k" -gt 1 ]; then method="opus55-div${label##*-diverse}"; else method="opus55"; fi
-  items[$scen]="${items[$scen]:-} ${label}-opus55-r${seed}:${method}:${k}:${seed}"
+  if [ "$k" -gt 1 ]; then method="${STUDY_MODEL}-div${label##*-diverse}"; else method="$STUDY_MODEL"; fi
+  items[$scen]="${items[$scen]:-} ${label}-${STUDY_MODEL}-r${seed}:${method}:${k}:${seed}"
 done < "$jobs_file"
 
 while true; do

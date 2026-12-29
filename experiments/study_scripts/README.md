@@ -5,7 +5,7 @@ for K policies with "different strategies" (`approach.num_policies`, see
 `docs/diverse-policies.md`) against K independent single runs, on the KinDER
 dynamic3d scenarios with the GPU batch environments (`docs/gpu-batch-envs.md`).
 
-All runs use Opus 5.5, the strict black box, and the GPU batch for the agent and
+The runs of December 2026 use Opus 5.5 (another model: see "Another model"), the strict black box, and the GPU batch for the agent and
 for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 (`STUDY_STATE`), which git ignores like the rest of `outputs/`.
 
@@ -52,6 +52,9 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `eval_pending.py` | Full evaluations on other computers, with the data set as the queue (see "Evaluations on other computers") |
 | `eval_queue.sh` | Run the evaluations of a queue file, a few at a time |
 | `run_continue.sh` | Continue a run's agent session with a new budget (neutral note only) |
+| `models.txt`, `study_models.py` | The models of the study; `STUDY_MODEL` chooses one |
+| `codex_login.sh` | Log in to the Codex account of the study, and show how long the login is valid |
+| `jobs/full_design.txt` | All 370 runs of the design, to repeat it with another model |
 | `scenarios.txt` | Scenario label, config, registry name and trace count |
 | `envserver_check.sh`, `memlog.sh` | Watch for crashed env servers and for memory |
 | `interrupted_sessions.py` | Find sessions that ended while background tasks ran |
@@ -59,6 +62,39 @@ for the evaluation. Queues, progress and logs go to `outputs/study_state/`
 | `hf_dataset.py` | Build a batch of runs for the Hugging Face data set, and upload it |
 | `repack_dataset.py` | Merge the table files of all batches on the Hub into one file for each table |
 | `patch_dynamic_os_import.py` | The verified harness patch of `__import__("os")` (used once, ScoopPour3D K=9) |
+
+## Another model
+
+`STUDY_MODEL=<tag>` chooses a row of `models.txt` for every script. Without it, the
+scripts run Opus 5.5 as before. The tag is in the run folders
+(`tossing-single-astra63-r42`), the method names (`astra63-div3`) and the queue folder
+(`outputs/study_state_astra63/`), so the models do not mix.
+
+GPT-6.3 Astra (`astra63`) runs in the Codex CLI:
+
+```bash
+# 1. The agent image with a newer Codex CLI. The Opus image stays as it is.
+CODEX_VERSION=0.180.0 CLAUDE_CODE_VERSION=2.1.348 \
+    IMAGE_TAG=robocode-strict-blackbox-codex180 bash docker/build_strict_blackbox.sh
+# 2. The account, on each computer (do not copy the login file), or an API key in
+#    ~/.config/codex-lab/api_key with that file as the account.
+experiments/study_scripts/codex_login.sh login
+# 3. One run, or the whole design.
+export STUDY_MODEL=astra63
+experiments/study_scripts/run_agent.sh tossing3d_generalized tossing-single 1 15 42
+.venv/bin/python experiments/study_scripts/scheduler.py \
+    experiments/study_scripts/jobs/full_design.txt
+```
+
+- The preset `codex_gpt63` gives Codex the conditions of the Claude runs: the agent sees
+  its budget, gets no advice on how to use it, and its session ends when it ends its
+  turn. The older Codex presets ask the agent to confirm its confidence instead.
+- A difference stays: `CLAUDE.md` tells Claude to use subagents; `AGENTS.md` has no such
+  line, and the Codex CLI tells its model to use them only on request.
+- Agents get the login without its refresh token, because parallel refreshes make each
+  other invalid. The scheduler starts no run when the login ends within `min_login_h`.
+- With a ChatGPT login the cost is not a charge: it is the usage at the API prices, and
+  the budget cap uses it.
 
 ## A phase of runs
 

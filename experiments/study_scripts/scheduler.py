@@ -55,10 +55,22 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from study_models import (  # type: ignore[import-not-found]
+    DEFAULT_MODEL,
+    current_model,
+)
+
+from robocode.utils.backends.codex import last_rate_limits
+from robocode.utils.codex_auth import login_hours_left
+
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parents[1]
+MODEL = current_model()  # STUDY_MODEL
 OUTPUTS = REPO / "outputs"
-STATE = Path(os.environ.get("STUDY_STATE", OUTPUTS / "study_state"))
+_STATE_NAME = "study_state" + (
+    "" if MODEL.tag == DEFAULT_MODEL else f"_{MODEL.tag}"  # one folder for each model
+)
+STATE = Path(os.environ.get("STUDY_STATE", OUTPUTS / _STATE_NAME))
 SCHED = STATE / "sched"
 LOGS = SCHED / "logs"
 CRASHED = OUTPUTS / "crashed"
@@ -99,9 +111,12 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "evict_gb": 2.5,  # below this, stop the newest evaluation or trace job
     "max_attempts": 3,
     "cost_alert_usd": 30.0,  # alert when the mean cost of a run is above this
-    # Claude token files that agent runs may use, in order: a run starts with the
+    # Account files (Claude token, Codex login or API key) that agent runs may use, in order: a run starts with the
     # first account that is not at a usage limit.
-    "accounts": ["~/.config/claude-lab/token"],
+    "accounts": [MODEL.account],
+    # Codex login: start no run when the login ends before this many hours, and alert
+    # at twice this time ("codex_login.sh login" makes a new one).
+    "min_login_h": 24.0,
     # alert when an account has used this much of a limit: one share for all, or
     # token file -> share (the stream reports the share only from 0.75 on)
     "usage_alert": 0.9,
@@ -164,7 +179,7 @@ class Run:
     @property
     def name(self) -> str:
         """The run folder."""
-        return f"{self.label}-opus55-r{self.seed}"
+        return f"{self.label}-{MODEL.tag}-r{self.seed}"
 
     @property
     def scenario(self) -> str:
@@ -175,8 +190,8 @@ class Run:
     def method(self) -> str:
         """The method name of the registry."""
         if self.k == 1:
-            return "opus55"
-        return "opus55-div" + self.label.rsplit("-diverse", 1)[1]
+            return MODEL.tag
+        return f"{MODEL.tag}-div" + self.label.rsplit("-diverse", 1)[1]
 
     @property
     def folder(self) -> Path:
@@ -442,6 +457,8 @@ def has_session(run: Run) -> bool:
 
 def last_limit_event(run: Run) -> dict[str, Any] | None:
     """The last ``rate_limit_info`` in the stream of the agent session."""
+    if MODEL.provider == "codex":
+        return codex_limit_event(run.folder / "sandbox" / ".agent_sessions" / "codex")
     path = run.folder / "stream.jsonl"
     try:
         with open(path, "rb") as stream:
@@ -456,6 +473,27 @@ def last_limit_event(run: Run) -> dict[str, Any] | None:
             except ValueError:
                 continue
     return None
+
+
+def codex_limit_event(sessions: Path) -> dict[str, Any] | None:
+    """The fullest limit of the account in the Codex session files, with the names of
+    the Claude events."""
+    limits = last_rate_limits(sessions) or {}
+    windows = [w for w in (limits.get("primary"), limits.get("secondary")) if w]
+    windows = [w for w in windows if w.get("used_percent") is not None]
+    if not windows:
+        return None
+    full = max(windows, key=lambda w: float(w["used_percent"]))
+    minutes = int(full.get("window_minutes") or 0)
+    used = float(full["used_percent"]) / 100
+    return {
+        "utilization": used,
+        "rateLimitType": {300: "five_hour", 10080: "seven_day"}.get(
+            minutes, f"{minutes}-minute"
+        ),
+        "resetsAt": full.get("resets_at") or 0,
+        "status": "rejected" if used >= 1 else "allowed",
+    }
 
 
 def account_name(token_file: str) -> str:
@@ -780,11 +818,34 @@ class Scheduler:
                 continue
             if self.blocked.get(account, [0])[0] > time.time():
                 continue
+            if not self.login_lasts(account):
+                continue
             until = self.limits["account_until"].get(account)
             if until is not None and time.time() > float(until):
                 continue
             return account
         return None
+
+    def login_lasts(self, account: str) -> bool:
+        """A Codex login is valid for long enough to start a run with it."""
+        path = Path(account).expanduser()
+        if MODEL.provider != "codex" or path.name != "auth.json":
+            return True
+        left = login_hours_left(path)
+        if left is None:
+            return True
+        need = float(self.limits["min_login_h"])
+        for hours, text in ((need, "no new agent runs"), (2 * need, "log in again")):
+            key = f"login {account} {hours}"
+            if left >= hours:
+                self.announced.discard(key)
+            elif key not in self.announced:
+                self.announced.add(key)
+                self.event(
+                    f"ALERT the login of {account_name(account)} ends in {left:.0f} h: "
+                    f"{text} (codex_login.sh login)"
+                )
+        return left >= need
 
     def watch_usage(self) -> None:
         """Alert when an account nears a usage limit; block one that reached it."""
@@ -1063,7 +1124,11 @@ class Scheduler:
             "MIN_HOST_FREE_GB": "0",
             "MIN_GPU_FREE_MB": "0",
             "ROBOCODE_CONTAINER_MEMORY": str(self.limits["container_memory"]),
-            "CLAUDE_TOKEN_FILE": str(Path(account).expanduser()),
+            (
+                "CODEX_ACCOUNT_FILE"
+                if MODEL.provider == "codex"
+                else "CLAUDE_TOKEN_FILE"
+            ): str(Path(account).expanduser()),
         }
         if run.cont_from:
             spent = read_json(OUTPUTS / run.cont_from / "results.json") or {}

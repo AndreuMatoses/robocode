@@ -1,0 +1,37 @@
+backend: codex
+model: gpt-6.3-astra
+# The Opus 5.5 runs of the diversity study use high effort too.
+reasoning_effort: high
+# Needs a newer Codex CLI than the default image has:
+# CODEX_VERSION=0.180.0 docker/build_strict_blackbox.sh --tag <image>, then
+# strict_image=<image>.
+# Standard USD/1M token rates, checked 2026-12-29:
+# https://developers.openai.com/api/docs/pricing
+# A cache write is the 30-minute one. Requests above 272,000 input tokens have the
+# long-context rates for all their tokens.
+input_usd_per_mtok: 8.0
+cached_input_usd_per_mtok: 0.4
+cache_write_usd_per_mtok: 10.0
+output_usd_per_mtok: 40.0
+long_context_tokens: 272000
+long_input_usd_per_mtok: 16.0
+long_cached_input_usd_per_mtok: 0.8
+long_cache_write_usd_per_mtok: 20.0
+long_output_usd_per_mtok: 60.0
+# The same conditions as the Claude runs: the agent knows its budget, gets no advice
+# on how to use it, and its session ends when it ends its turn.
+confidence_protocol: false
+# The first answer at high effort can take minutes.
+usage_start_timeout_s: 1200
+allow_other_models: true
+# No path out of the sandbox through the account or the CLI: connectors, plugins,
+# image generation, browsers.
+disable_features:
+  - apps
+  - plugins
+  - remote_plugin
+  - image_generation
+  - tool_suggest
+  - browser_use
+  - computer_use
+  - in_app_browser

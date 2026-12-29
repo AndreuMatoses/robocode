@@ -698,7 +698,12 @@ def _main(cfg: DictConfig) -> float:
         results["agent_cost_usd"] = agent_cost
     continued_from = getattr(approach, "continued_from", None)
     if continued_from is not None:
-        # The CLI reports agent_cost_usd of a continued session as the running
+        backend_cfg = cfg.approach.get("backend") or {}
+        if backend_cfg.get("backend") == "codex" and agent_cost is not None:
+            # The Codex backend reports the cost since the continuation only.
+            earlier = continued_from.get("agent_cost_usd") or 0.0
+            results["agent_cost_usd"] = agent_cost + earlier
+        # The Claude CLI reports agent_cost_usd of a continued session as the running
         # total of the conversation; the earlier run's total is recorded here.
         results["continued_from"] = continued_from
     num_generations = getattr(approach, "num_generations", None)

@@ -36,6 +36,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -44,6 +45,13 @@ from typing import Any, Iterable
 
 import pandas as pd
 from omegaconf import OmegaConf
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# pylint: disable-next=wrong-import-position
+from study_models import (  # type: ignore[import-not-found]  # noqa: E402
+    model_of_method,
+    study_models,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = REPO / "outputs" / "local_runs_data" / "data"
@@ -60,13 +68,32 @@ TOKEN_FILES = (
     Path("~/.config/claude-lab/token"),
     Path("~/.config/claude-personal/token"),
 )
+# The same for Codex: the tokens of a login (auth.json) or an API key.
+CODEX_FILES = tuple(
+    sorted(
+        {
+            Path(model.account).with_name(name)
+            for model in study_models().values()
+            if model.provider == "codex"
+            for name in ("auth.json", "api_key")
+        }
+        | {Path("~/.codex/auth.json")}
+    )
+)
+# OpenAI keys and login tokens of any account (a login gets new tokens over time)
+OPENAI_TOKEN = re.compile(
+    rb"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}"
+    rb"|eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{100,}\.[A-Za-z0-9_-]{40,}"
+)
 TABLES = ("runs", "policies", "episodes", "commits", "programs")
 SCENARIOS = Path(__file__).resolve().parent / "scenarios.txt"
 TRACE_INSTANCES = range(50)  # start layouts 0..49 of each policy (the analysis)
 
-# registry method: opus55 (single runs) or opus55-div<K>[suffix]-p<i>
+# registry method: <model> (single runs) or <model>-div<K>[suffix]-p<i>, for the
+# models of models.txt, for example opus55 and opus55-div3-p1
+_MODEL_TAGS = "|".join(study_models())
 REGISTRY_METHOD = re.compile(
-    r"^(?P<method>opus55(?:-div\d+[a-z]*)?)(?:-p(?P<policy>\d+))?$"
+    rf"^(?P<method>(?:{_MODEL_TAGS})(?:-div\d+[a-z]*)?)(?:-p(?P<policy>\d+))?$"
 )
 POLICY_FILE = re.compile(r"^approach(?:_(\d+))?\.py$")
 # seeds that the evaluation writes in its log lines (a batch seed is 64-bit)
@@ -124,6 +151,26 @@ def _read_secret(path: Path) -> str:
     return value
 
 
+def codex_tokens(paths: Iterable[Path] = CODEX_FILES) -> set[str]:
+    """The Codex tokens and keys on this computer."""
+    out: set[str] = set()
+    for path in (p.expanduser() for p in paths):
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8").strip()
+        if path.name == "auth.json":
+            auth = json.loads(text)
+            tokens = auth.get("tokens") or {}
+            values = [auth.get("OPENAI_API_KEY")]
+            values += [
+                tokens.get(k) for k in ("id_token", "access_token", "refresh_token")
+            ]
+            out |= {v for v in values if v}
+        elif text:
+            out.add(text)
+    return out
+
+
 class Secrets:
     """The values that must not leave this computer, and the checks for them."""
 
@@ -133,6 +180,7 @@ class Secrets:
         self.tokens = {self.token} | {
             _read_secret(p) for p in TOKEN_FILES if p.expanduser().exists()
         }
+        self.tokens |= codex_tokens()
         self.batch_seeds: set[str] = set()
 
         self._cache: tuple[int, re.Pattern[str], re.Pattern[bytes]] | None = None
@@ -162,6 +210,8 @@ class Secrets:
     def find(self, data: bytes) -> str | None:
         """The kind of secret in *data*, or None."""
         if any(token.encode() in data for token in self.tokens):
+            return "token"
+        if OPENAI_TOKEN.search(data):
             return "token"
         if self._patterns()[1].search(data):
             return "seed"
@@ -612,7 +662,10 @@ def run_tables(
         "environment": env,
         "seed": seed,
         "model": str(cfg.approach.backend.model),
-        "reasoning_effort": str(cfg.approach.backend.get("effort", "")),
+        "reasoning_effort": str(
+            cfg.approach.backend.get("effort")
+            or cfg.approach.backend.get("reasoning_effort", "")
+        ),
         "num_policies": k,
         "diversity_qualifier": (
             str(cfg.approach.get("diversity_qualifier", "different")) if k > 1 else None
@@ -864,9 +917,16 @@ def card(runs: pd.DataFrame, policies: pd.DataFrame) -> str:
         "|---|---|---|---|---|---|",
     ]
 
-    def order(m: str) -> tuple[int, str]:
-        found = re.match(r"opus55-div(\d+)", m)
-        return (int(found.group(1)) if found else 1, m)
+    tags = list(study_models())
+
+    def order(m: str) -> tuple[int, int, str]:
+        model = model_of_method(m)
+        found = re.search(r"-div(\d+)", m)
+        return (
+            tags.index(model) if model in tags else len(tags),
+            int(found.group(1)) if found else 1,
+            m,
+        )
 
     for method in sorted(runs.method_id.unique(), key=order):
         sub = runs[runs.method_id == method]
@@ -875,6 +935,11 @@ def card(runs: pd.DataFrame, policies: pd.DataFrame) -> str:
             f"{sub.environment.nunique()} | {pd.to_numeric(sub.solve_rate).mean():.2f} | "
             f"{pd.to_numeric(sub.best_policy_solve_rate).mean():.2f} |"
         )
+    others = runs[runs.method_id.map(model_of_method) != "opus55"]
+    if len(others):  # the text above names only Opus 5.5
+        names = others.model.groupby(others.method_id.map(model_of_method)).first()
+        lines += ["", "Other models, with the same method names:"]
+        lines += [f"- `{tag}`: {model}" for tag, model in names.items()]
     envs = ", ".join(f"`{e}`" for e in sorted(runs.environment.unique()))
     body = "\n".join(lines)
     pending = runs[runs.note.fillna("").str.startswith(PENDING_NOTE)]

@@ -148,6 +148,10 @@ class _Response(io.BytesIO):
         """Return the minimal streaming response headers."""
         return "text/event-stream" if name == "Content-Type" else default
 
+    def getheaders(self):
+        """The usage of the account, and a header that must stay on the host."""
+        return [("x-codex-primary-used-percent", "42"), ("set-cookie", "secret")]
+
 
 @pytest.fixture
 def broker(tmp_path: Path, monkeypatch):
@@ -530,3 +534,30 @@ def test_claude_login_kind_matches_the_host(oauth):
     _, env = _model_client("claude", ["claude"], claude_oauth=oauth)
     assert ("APPTAINERENV_CLAUDE_CODE_OAUTH_TOKEN" in env) is oauth
     assert ("APPTAINERENV_ANTHROPIC_AUTH_TOKEN" in env) is not oauth
+
+
+def test_codex_client_version_and_lite_flag_forwarded(chatgpt_broker):
+    """The ChatGPT endpoint needs the CLI version and the tools-in-input flag."""
+    address, requests, _ = chatgpt_broker
+    agents = ("codex_exec/0.180.0 (Debian 12.0.0; x86_64)", "evil/9.9.9 (x)")
+    for agent, flag in zip(agents, ("true", "true, x-evil: 1")):
+        conn = _UnixHTTP(str(address))
+        conn.request(
+            "POST",
+            "/v1/responses",
+            body=_body(),
+            headers={
+                "User-Agent": agent,
+                "x-openai-internal-codex-responses-lite": flag,
+            },
+        )
+        response = conn.getresponse()
+        assert response.status == 200
+        assert response.getheader("x-codex-primary-used-percent") == "42"
+        assert response.getheader("set-cookie") is None
+        conn.close()
+    base = {"Content-Type", "Accept", "Authorization"}
+    lite = "x-openai-internal-codex-responses-lite"
+    assert set(requests[0][3]) == base | {"version", lite}
+    assert requests[0][3]["version"] == "0.180.0"
+    assert set(requests[1][3]) == base
