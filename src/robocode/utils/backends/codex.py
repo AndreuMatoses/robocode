@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from omegaconf import DictConfig
 
@@ -28,8 +28,65 @@ _RATE_LIMIT_RE = re.compile(
     r"(?:resets?\s+)(\d{1,2}(?::\d{2})?(?:am|pm)(?:\s+UTC)?)",
     re.IGNORECASE,
 )
+# The CLI's text for a usage limit of the account. It names a time without a time zone
+# (or a date), so the reset time comes from the session file (``_limit_reset``).
+_USAGE_LIMIT_RE = re.compile(r"hit your usage limit|usage limit has been reached", re.I)
+# A limit that resets later than this ends the session instead of a wait in it.
+_MAX_LIMIT_WAIT_S = 5.5 * 3600
 _OUTPUT_TOKEN_LIMIT_RE = re.compile(r"(?:maximum output|max output|output token)", re.I)
 _PROMPT_TOO_LONG_RE = re.compile(r"(?:prompt is too long|context length)", re.I)
+
+
+# The part of the usage in requests with a long context, for its own rates.
+_LONG_KEYS = {
+    "input_tokens": "long_input_tokens",
+    "cached_input_tokens": "long_cached_input_tokens",
+    "cache_write_input_tokens": "long_cache_write_input_tokens",
+    "output_tokens": "long_output_tokens",
+}
+
+
+def _tokens_cost(usage: dict[str, int], rates: dict[str, float]) -> float:
+    """The cost in USD. Cached tokens and cache writes are parts of the input."""
+    cached = usage.get("cached_input_tokens", 0)
+    uncached = max(usage.get("input_tokens", 0) - cached, 0)
+    written = min(usage.get("cache_write_input_tokens", 0), uncached)
+    return (
+        (uncached - written) * rates["input"]
+        + written * rates["write"]
+        + cached * rates["cached"]
+        + usage.get("output_tokens", 0) * rates["output"]
+    ) / 1_000_000
+
+
+def last_rate_limits(session_root: Path) -> dict[str, Any] | None:
+    """The newest report of the account limits in the session files, or None.
+
+    ``primary`` and ``secondary`` have ``used_percent``, ``window_minutes`` and
+    ``resets_at`` (epoch seconds)."""
+    newest = ""
+    found: dict[str, Any] | None = None
+    for path in session_root.rglob("*.jsonl"):
+        try:
+            with path.open("rb") as session:
+                session.seek(max(0, path.stat().st_size - 4_000_000))
+                lines = session.read().decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line or '"token_count"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            limits = (event.get("payload") or {}).get("rate_limits")
+            if limits:
+                stamp = str(event.get("timestamp", ""))
+                if found is None or stamp > newest:
+                    newest, found = stamp, limits
+                break
+    return found
 
 
 class CodexBackend(AgentBackend):
@@ -40,6 +97,28 @@ class CodexBackend(AgentBackend):
         self._input_rate = float(backend_cfg.get("input_usd_per_mtok", 10.0))
         self._cached_rate = float(backend_cfg.get("cached_input_usd_per_mtok", 1.0))
         self._output_rate = float(backend_cfg.get("output_usd_per_mtok", 50.0))
+        # Without its own rate, a cache write costs as much as other new input.
+        self._cache_write_rate = float(
+            backend_cfg.get("cache_write_usd_per_mtok", self._input_rate)
+        )
+        # A request with more input tokens than this has the ``long_*`` rates.
+        self._long_context = int(backend_cfg.get("long_context_tokens", 0))
+        self._long_rates = {
+            "input": float(backend_cfg.get("long_input_usd_per_mtok", 0.0)),
+            "cached": float(backend_cfg.get("long_cached_input_usd_per_mtok", 0.0)),
+            "write": float(backend_cfg.get("long_cache_write_usd_per_mtok", 0.0)),
+            "output": float(backend_cfg.get("long_output_usd_per_mtok", 0.0)),
+        }
+        # True: the agent must confirm its confidence, or the harness resumes it until
+        # the budget is used up, and AGENTS.md advises how to use the budget. False:
+        # the agent only gets the budget numbers, as Claude Code gives them.
+        self._confidence_protocol = bool(backend_cfg.get("confidence_protocol", True))
+        # CLI features to switch off, for example the connectors of the account.
+        self._disable_features = tuple(backend_cfg.get("disable_features", ()))
+        # False: a subagent on another model ends the run (its price is unknown).
+        # True: its tokens count at the rates of the main model.
+        self._allow_other_models = bool(backend_cfg.get("allow_other_models", False))
+        self._limit_before_usage = False
         self._max_budget_usd = 0.0
         self._max_turns = 0
         self._session_root: Path | None = None
@@ -76,7 +155,8 @@ class CodexBackend(AgentBackend):
         command = os.environ.get("ROBOCODE_CODEX_CMD", "codex")
         if config.resume_previous_session:
             self._previous_session_usage = self._read_session_usage()
-            if not self._previous_session_usage:
+            # A usage limit can stop the first request, so that nothing is spent yet.
+            if not self._previous_session_usage and not self._limit_before_usage:
                 raise ValueError(
                     "Cannot resume Codex without authoritative usage history"
                 )
@@ -103,6 +183,8 @@ class CodexBackend(AgentBackend):
             "--ignore-user-config",
             "--dangerously-bypass-approvals-and-sandbox",
         ]
+        for feature in self._disable_features:
+            args += ["--disable", feature]
         if config.mcp_tools:
             log_path = mcp_log_file_path or str(
                 (config.sandbox_dir / ".mcp" / "mcp_server.log").resolve()
@@ -137,7 +219,11 @@ class CodexBackend(AgentBackend):
         return args
 
     def stdin_text(self, config: SandboxConfig) -> str:
-        if config.resume_previous_session and config.max_budget_usd > 0:
+        if (
+            self._confidence_protocol
+            and config.resume_previous_session
+            and config.max_budget_usd > 0
+        ):
             return (
                 f"{config.prompt}\n\nRemaining shared budget: "
                 f"${config.max_budget_usd:.2f}. Do not restart from scratch. "
@@ -171,7 +257,8 @@ class CodexBackend(AgentBackend):
         docker_python: str = "",
         primitive_names: tuple[str, ...] = (),
     ) -> None:
-        template = Path(__file__).with_name("prompt.txt").read_text(encoding="utf-8")
+        name = "prompt.txt" if self._confidence_protocol else "prompt_neutral.txt"
+        template = Path(__file__).with_name(name).read_text(encoding="utf-8")
         instructions = template.format(
             system_prompt=config.system_prompt,
             max_budget_usd=config.max_budget_usd,
@@ -193,6 +280,7 @@ class CodexBackend(AgentBackend):
         is_error = False
         error_text: str | None = None
         rate_limit_reset: str | None = None
+        usage_limit_hit = False
         num_turns = 0
         num_tool_calls = 0
         turn_limit_hit = False
@@ -298,6 +386,9 @@ class CodexBackend(AgentBackend):
                     match = _RATE_LIMIT_RE.search(error_text)
                     if match:
                         rate_limit_reset = match.group(1)
+                    elif _USAGE_LIMIT_RE.search(error_text):
+                        usage_limit_hit = True
+                        rate_limit_reset = self._limit_reset()
                     output_token_limit_hit = bool(
                         _OUTPUT_TOKEN_LIMIT_RE.search(error_text)
                     )
@@ -329,7 +420,13 @@ class CodexBackend(AgentBackend):
             latest_usage = session_usage
         elif self._max_budget_usd <= 0:
             latest_usage = stdout_usage
-        if self._max_budget_usd > 0 and not session_usage:
+        # A session that a usage limit stops at its first request has no usage.
+        self._limit_before_usage = usage_limit_hit and not session_usage
+        if (
+            self._max_budget_usd > 0
+            and not session_usage
+            and not self._limit_before_usage
+        ):
             accounting_error.append(
                 "No authoritative token_usage_record usage available"
             )
@@ -353,7 +450,8 @@ class CodexBackend(AgentBackend):
             output_token_limit_hit = False
             prompt_too_long_hit = False
         if (
-            not is_error
+            self._confidence_protocol
+            and not is_error
             and not proc.returncode
             and 0 < self._max_budget_usd
             and self._max_budget_usd - run_cost <= 0.50 + 1e-9
@@ -364,7 +462,8 @@ class CodexBackend(AgentBackend):
             is_error = True
             error_text = "Codex remaining budget <= $0.50; not resuming"
         unconfirmed_solution = bool(
-            not is_error
+            self._confidence_protocol
+            and not is_error
             and not proc.returncode
             and self._max_budget_usd > 0
             and run_cost < self._max_budget_usd
@@ -401,6 +500,10 @@ class CodexBackend(AgentBackend):
             "output_tokens": output_tokens,
             "cached_input_tokens": cached_tokens,
         }
+        for key in ("cache_write_input_tokens", *_LONG_KEYS.values()):
+            used = latest_usage.get(key, 0) - previous.get(key, 0)
+            if used > 0:
+                run_usage[key] = used
         return _StreamParseResult(
             is_error=is_error,
             error_text=error_text,
@@ -419,6 +522,27 @@ class CodexBackend(AgentBackend):
             stop_reason=stop_reason,
             model_usage=dict(run_usage),
         )
+
+    def attach_sessions(self, sandbox_dir: Path) -> None:
+        """Read the usage of a finished session from *sandbox_dir* (no new session)."""
+        self._session_root = sandbox_codex_sessions(sandbox_dir)
+
+    def _limit_reset(self) -> str | None:
+        """When the usage limit that stopped the session resets, as ``8:55pm UTC``.
+
+        None if the time is unknown or too far away to wait for it."""
+        limits = last_rate_limits(self._session_root) if self._session_root else None
+        windows = [
+            w
+            for w in ((limits or {}).get("primary"), (limits or {}).get("secondary"))
+            if w and w.get("resets_at") and float(w.get("used_percent") or 0) >= 100
+        ]
+        if not windows:
+            return None
+        reset = max(float(w["resets_at"]) for w in windows)
+        if reset - time.time() > _MAX_LIMIT_WAIT_S:
+            return None
+        return time.strftime("%I:%M%p UTC", time.gmtime(reset)).lstrip("0")
 
     def _read_session_usage(self) -> dict[str, int]:
         """Sum unique response usage, never resettable token_count snapshots."""
@@ -451,8 +575,15 @@ class CodexBackend(AgentBackend):
                         and self._model
                         and payload.get("model") != self._model
                     ):
-                        raise ValueError(
-                            "Codex model differs from configured pricing model"
+                        if not self._allow_other_models:
+                            raise ValueError(
+                                "Codex model differs from configured pricing model"
+                            )
+                        logger.warning(
+                            "Codex used another model (%s); it counts at the rates "
+                            "of %s",
+                            payload.get("model"),
+                            self._model,
                         )
                     if event.get("type") != "token_usage_record":
                         continue
@@ -468,6 +599,11 @@ class CodexBackend(AgentBackend):
                             raise ValueError(f"Invalid Codex {key}: {value!r}")
                     if usage["cached_input_tokens"] > usage["input_tokens"]:
                         raise ValueError("Cached input exceeds total input")
+                    # not in the records of older CLI versions
+                    write = usage.get("cache_write_input_tokens", 0)
+                    # pylint: disable-next=unidiomatic-typecheck
+                    if type(write) is not int or write < 0:
+                        raise ValueError(f"Invalid Codex cache write: {write!r}")
                     previous = self._response_usages.get(response_id)
                     if previous is not None and previous != usage:
                         raise ValueError("Conflicting duplicate Codex response usage")
@@ -476,6 +612,9 @@ class CodexBackend(AgentBackend):
         for usage in self._response_usages.values():
             for key, value in usage.items():
                 totals[key] = totals.get(key, 0) + value
+            if 0 < self._long_context < usage["input_tokens"]:
+                for key, long_key in _LONG_KEYS.items():
+                    totals[long_key] = totals.get(long_key, 0) + usage.get(key, 0)
         return totals
 
     @staticmethod
@@ -528,6 +667,15 @@ class CodexBackend(AgentBackend):
             return
         remaining = max(self._max_budget_usd - run_cost, 0.0)
         previous_cost = self._usage_cost(self._previous_session_usage)
+        if not self._confidence_protocol:
+            self._save_status(
+                {
+                    "max_budget_usd": round(previous_cost + self._max_budget_usd, 4),
+                    "spent_usd": round(previous_cost + run_cost, 4),
+                    "remaining_usd": round(remaining, 4),
+                }
+            )
+            return
         warning_threshold = (
             1.0 if remaining <= 1.0 else 2.0 if remaining <= 2.0 else None
         )
@@ -554,16 +702,25 @@ class CodexBackend(AgentBackend):
                 )
             ),
         }
+        self._save_status(status)
+
+    def _save_status(self, status: dict[str, Any]) -> None:
+        assert self._session_root is not None
         path = self._session_root / "budget_status.json"
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(status) + "\n", encoding="utf-8")
         temporary.replace(path)
 
     def _usage_cost(self, usage: dict[str, int]) -> float:
-        cached = usage.get("cached_input_tokens", 0)
-        uncached = max(usage.get("input_tokens", 0) - cached, 0)
-        return (
-            uncached * self._input_rate
-            + cached * self._cached_rate
-            + usage.get("output_tokens", 0) * self._output_rate
-        ) / 1_000_000
+        rates = {
+            "input": self._input_rate,
+            "cached": self._cached_rate,
+            "write": self._cache_write_rate,
+            "output": self._output_rate,
+        }
+        cost = _tokens_cost(usage, rates)
+        long_usage = {key: usage.get(name, 0) for key, name in _LONG_KEYS.items()}
+        if any(long_usage.values()):  # these tokens are in the first sum too
+            cost += _tokens_cost(long_usage, self._long_rates)
+            cost -= _tokens_cost(long_usage, rates)
+        return cost

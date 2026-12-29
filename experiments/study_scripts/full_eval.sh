@@ -11,7 +11,7 @@ run="$1"; env="$2"; k="$3"; seed="$4"; shift 4
 cd "$REPO"
 name="${run}-fulleval"
 "$PY" experiments/run_experiment.py \
-  approach=agentic approach/backend=claude_opus55 approach.num_policies="${k}" \
+  approach=agentic approach/backend="${BACKEND}" approach.num_policies="${k}" \
   approach.load_dir="outputs/${run}" \
   environment="${env}" primitive_level=none \
   approach.blackbox=true approach.blackbox_strict=true \

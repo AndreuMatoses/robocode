@@ -30,6 +30,7 @@ podman build \
     --build-arg "USER_UID=$(id -u)" \
     --build-arg "USER_GID=$(id -g)" \
     --build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION:-latest}" \
+    ${CODEX_VERSION:+--build-arg "CODEX_VERSION=${CODEX_VERSION}"} \
     "${REPO_ROOT}"
 
 echo "[2/3] Saving OCI image to ${TAR_PATH} ..."

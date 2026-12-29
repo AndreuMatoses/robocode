@@ -1,0 +1,8 @@
+# tag:backend config:provider:agent image:default account file
+# The models of the study. STUDY_MODEL=<tag> chooses one for all scripts (default:
+# opus55). The tag is in the run folders (<label>-<tag>-r<seed>) and in the method
+# names (<tag>, <tag>-div<K>). An empty image is the default strict image.
+# Account file: claude: an OAuth token. codex: auth.json of a login in a folder of its
+# own (codex_login.sh), or a file with an API key (any other file name).
+opus55:claude_opus55:claude::~/.config/claude-lab/token
+astra63:codex_gpt63:codex:robocode-strict-blackbox-codex180:~/.config/codex-lab/auth.json

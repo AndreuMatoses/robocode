@@ -27,8 +27,10 @@ from datetime import datetime
 from pathlib import Path
 
 from omegaconf import OmegaConf
+from study_models import current_model  # type: ignore[import-not-found]
 
 from robocode.utils.backends.claude import ClaudeBackend
+from robocode.utils.backends.codex import CodexBackend
 from robocode.utils.sandbox import _stream_result_to_sandbox_result
 
 REPO = Path(__file__).resolve().parents[2]
@@ -104,7 +106,8 @@ def main() -> None:
         "EVAL_SEED_FILE", str(Path.home() / ".config" / "robocode" / "eval_seed")
     )
     command = [sys.executable, "experiments/run_experiment.py", "approach=agentic"]
-    command += ["approach/backend=claude_opus55", f"approach.num_policies={args.k}"]
+    model = current_model()
+    command += [f"approach/backend={model.backend}", f"approach.num_policies={args.k}"]
     command += [f"approach.load_dir={run_dir}", f"environment={args.env}"]
     command += ["primitive_level=none", "approach.blackbox=true"]
     command += ["approach.blackbox_strict=true", "batch_env.agent=false"]
@@ -129,7 +132,13 @@ def main() -> None:
         stderr=subprocess.PIPE,
         text=True,
     ) as proc:
-        stream = ClaudeBackend(OmegaConf.create({})).parse_stream(proc, replay)
+        if model.provider == "codex":  # its usage is in the session files
+            config = OmegaConf.load(run_dir / ".hydra" / "config.yaml")
+            codex = CodexBackend(config.approach.backend)
+            codex.attach_sessions(run_dir / "sandbox")
+            stream = codex.parse_stream(proc, replay)
+        else:
+            stream = ClaudeBackend(OmegaConf.create({})).parse_stream(proc, replay)
     replay.unlink(missing_ok=True)
     session = _stream_result_to_sandbox_result(
         stream, run_dir / "sandbox", "approach.py", session_seconds(log)

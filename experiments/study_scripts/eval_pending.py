@@ -64,12 +64,14 @@ from hf_dataset import (  # type: ignore[import-not-found]  # noqa: E402
     _copy_tree,
     _read_secret,
     cached_download,
+    codex_tokens,
     collect_batch_seeds,
     eval_finished,
     hub_files,
     scrub_tree,
     verify_tree,
 )
+from study_models import model_of_method  # type: ignore[import-not-found]  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parent
 OUTPUTS = REPO / "outputs"
@@ -91,6 +93,7 @@ class EvalSecrets(Secrets):
         self.tokens = {
             _read_secret(p) for p in TOKEN_FILES if p.expanduser().exists()
         } or {"sk-ant-"}
+        self.tokens |= codex_tokens()
         self.batch_seeds: set[str] = set()
         self._cache = None
 
@@ -205,7 +208,8 @@ def eval_args(row: Any, folder: str) -> list[str]:
     for jobs in sorted((SCRIPTS / "jobs").glob("*.txt")):
         for line in jobs.read_text("utf-8").splitlines():
             job = line.split()
-            if len(job) > 5 and f"{job[1]}-opus55-r{job[4]}" == row.source_run_folder:
+            model = model_of_method(str(row.method_id))
+            if len(job) > 5 and f"{job[1]}-{model}-r{job[4]}" == row.source_run_folder:
                 extra = job[5:]
     k, seed = str(int(row.num_policies)), str(int(row.seed))
     return [folder, configs[row.environment], k, seed, *extra]
@@ -234,7 +238,7 @@ def read_results(folder: Path) -> dict[str, Any] | None:
     return results if eval_finished(results) else None
 
 
-def evaluate(args: list[str]) -> dict[str, Any]:
+def evaluate(args: list[str], model: str) -> dict[str, Any]:
     """Run the full evaluation, and lost batches once more. Returns what to record
     about it."""
     folder = OUTPUTS / f"{args[0]}-fulleval"
@@ -251,7 +255,7 @@ def evaluate(args: list[str]) -> dict[str, Any]:
         subprocess.run(
             [str(SCRIPTS / "full_eval_worlds.sh"), *args],
             cwd=REPO,
-            env={**os.environ, **redo},
+            env={**os.environ, "STUDY_MODEL": model, **redo},
             check=False,
         )
         if read_results(folder) is None:
@@ -340,7 +344,8 @@ def cmd_run(computer: str, only: list[str], limit: int | None) -> None:
         folder = str(hub.runs.loc[run_id].source_run_folder)
         print(f"{time.strftime('%F %T')} {run_id} -> outputs/{folder}", flush=True)
         get_run(hub, run_id, OUTPUTS / folder)
-        info = evaluate(eval_args(hub.runs.loc[run_id], folder))
+        row = hub.runs.loc[run_id]
+        info = evaluate(eval_args(row, folder), model_of_method(str(row.method_id)))
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "fulleval.tar.gz"
             pack(
@@ -421,7 +426,8 @@ def cmd_check() -> None:
     for run_id in REFERENCES:
         folder = f"evalcheck-{run_id.replace('/', '-')}"
         get_run(hub, run_id, OUTPUTS / folder)
-        info = evaluate(eval_args(hub.runs.loc[run_id], folder))
+        row = hub.runs.loc[run_id]
+        info = evaluate(eval_args(row, folder), model_of_method(str(row.method_id)))
         results = read_results(OUTPUTS / f"{folder}-fulleval") or {}
         lines.append(f"{run_id} ({info['hours']} h)")
         for pol in results.get("policies", [{"policy_file": "approach.py", **results}]):

@@ -1,0 +1,5 @@
+{system_prompt}
+
+USD budget of this session: ${original_budget_usd:.2f}; ${max_budget_usd:.2f} remaining. `.agent_sessions/codex/budget_status.json` has the current numbers. The session ends when the budget is used up.
+
+{sandbox_instructions}

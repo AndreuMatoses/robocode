@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from robocode.utils.backends import (
     DEFAULT_BACKEND_CFG,
@@ -355,6 +355,121 @@ class TestCodexBackend:
 
         assert not result.is_error
         assert not result.unconfirmed_solution
+
+
+def codex_proc(events: list[dict], returncode: int = 0) -> MagicMock:
+    """A finished Codex process with *events* on its stdout."""
+    proc = MagicMock(spec=subprocess.Popen)
+    proc.stdout = iter(json.dumps(event) + "\n" for event in events)
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.returncode = returncode
+    return proc
+
+
+def codex_record(response_id: str, **usage: int) -> str:
+    """A usage record as Codex 0.180 writes it."""
+    usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, **usage}
+    payload = {"response_id": response_id, "usage": usage}
+    return json.dumps({"type": "token_usage_record", "payload": payload}) + "\n"
+
+
+class TestCodexStudyPreset:
+    """The preset codex_gpt63: exact prices, and the conditions of the Claude runs."""
+
+    @staticmethod
+    def _backend(tmp_path: Path) -> tuple[CodexBackend, Path]:
+        path = Path(__file__).parents[2] / "experiments/conf/approach/backend"
+        cfg = OmegaConf.load(path / "codex_gpt63.yaml")
+        assert isinstance(cfg, DictConfig)
+        backend = CodexBackend(cfg)
+        backend.build_cli_cmd(
+            SandboxConfig(sandbox_dir=tmp_path, model=cfg.model, max_budget_usd=15.0)
+        )
+        return backend, tmp_path / ".agent_sessions" / "codex"
+
+    def test_cost_with_cache_writes_and_long_context(self, tmp_path: Path) -> None:
+        """Each token has its own rate; a long request has the long-context rates."""
+        backend, sessions = self._backend(tmp_path)
+        (sessions / "root.jsonl").write_text(
+            codex_record(
+                "short",
+                input_tokens=100_000,
+                cached_input_tokens=60_000,
+                cache_write_input_tokens=30_000,
+                output_tokens=1_000,
+            )
+            + codex_record(
+                "long",
+                input_tokens=300_000,
+                cached_input_tokens=200_000,
+                cache_write_input_tokens=50_000,
+                output_tokens=2_000,
+            )
+        )
+        result = backend.parse_stream(codex_proc([{"type": "turn.completed"}]))
+        short = 10_000 * 8 + 60_000 * 0.4 + 30_000 * 10 + 1_000 * 40
+        long = 50_000 * 16 + 200_000 * 0.8 + 50_000 * 20 + 2_000 * 60
+        assert result.total_cost == pytest.approx((short + long) / 1e6)
+        # the agent ended its turn: no confidence marker, and no second session
+        assert not result.is_error and not result.unconfirmed_solution
+
+    def test_neutral_instructions(self, tmp_path: Path) -> None:
+        """The agent gets its budget, and no advice on how to use it."""
+        backend, sessions = self._backend(tmp_path)
+        config = SandboxConfig(
+            sandbox_dir=tmp_path, system_prompt="Solve the task.", max_budget_usd=15.0
+        )
+        backend.setup_sandbox_files(config, docker_python="/python")
+        text = (tmp_path / "AGENTS.md").read_text()
+        assert "Solve the task." in text and "$15.00 remaining" in text
+        for word in ("confiden", "subagent", "approach.py on disk", "wrap_up"):
+            assert word not in text
+        status = json.loads((sessions / "budget_status.json").read_text())
+        assert set(status) == {"max_budget_usd", "spent_usd", "remaining_usd"}
+
+    @pytest.mark.parametrize("hours, waits", [(2, True), (50, False)])
+    def test_usage_limit(self, tmp_path: Path, hours: float, waits: bool) -> None:
+        """Wait in the session for a near reset; a far one ends the session."""
+        backend, sessions = self._backend(tmp_path)
+        reset = int(time.time() + hours * 3600)
+        limits = {"primary": {"used_percent": 100.0, "resets_at": reset}}
+        payload = {"type": "token_count", "info": None, "rate_limits": limits}
+        event = {"timestamp": "2026", "type": "event_msg", "payload": payload}
+        (sessions / "root.jsonl").write_text(json.dumps(event) + "\n")
+        text = "You\u2019ve hit your usage limit. Visit x or try again at 8:55 PM."
+        result = backend.parse_stream(
+            codex_proc([{"type": "turn.failed", "error": {"message": text}}], 1)
+        )
+        assert result.is_error and result.error_text == text
+        assert result.total_cost == 0
+        expected = time.strftime("%I:%M%p UTC", time.gmtime(reset)).lstrip("0")
+        assert result.rate_limit_reset == (expected if waits else None)
+        # nothing is spent yet, and the session can still continue
+        backend.build_cli_cmd(
+            SandboxConfig(sandbox_dir=tmp_path, resume_previous_session=True)
+        )
+
+    def test_subagent_on_another_model_does_not_end_the_run(
+        self, tmp_path: Path
+    ) -> None:
+        """Its tokens count at the rates of the main model."""
+        backend, sessions = self._backend(tmp_path)
+        context = {"type": "turn_context", "payload": {"model": "another"}}
+        (sessions / "child.jsonl").write_text(
+            json.dumps(context) + "\n" + codex_record("child", output_tokens=1_000)
+        )
+        result = backend.parse_stream(codex_proc([{"type": "turn.completed"}]))
+        assert not result.is_error
+        assert result.total_cost == pytest.approx(0.04)
+
+    def test_connectors_are_off(self, tmp_path: Path) -> None:
+        """The account's connectors would be a way out of the sandbox."""
+        backend, _ = self._backend(tmp_path)
+        command = backend.build_cli_cmd(SandboxConfig(sandbox_dir=tmp_path))
+        off = {b for a, b in zip(command, command[1:]) if a == "--disable"}
+        assert {"apps", "plugins", "image_generation"} <= off
+        assert command[-1] == "-"
 
 
 # ---------------------------------------------------------------------------

@@ -7,8 +7,8 @@
 #   env short: the scenario name of the registry, for example scooppour3d.
 #   count: the object count of the traces (the first design count), or none for a
 #     fixed-count task.
-#   method: opus55 for single runs, opus55-div<K> for diverse runs (the registry
-#     makes K methods opus55-div<K>-p1 ... -pK).
+#   method: <model> for single runs, <model>-div<K> for diverse runs, for example
+#     opus55-div3 (the registry makes K methods opus55-div3-p1 ... -p3).
 #   EVALQ (environment): the evaluation queue file (default: $STATE/evals.queue).
 #   TRACE_JOBS (environment): policies to record at the same time (default: 8).
 # Example:
@@ -61,14 +61,16 @@ grid() {  # title out item... (item = method:seed:label)
     "${args[@]}" -o "$V/$out" --labels "${labels[@]}" --title "$title" 2>&1 \
     | grep -E "video ->|Error|Traceback"
 }
+# the videos of the Opus runs have no model in their names
+of_model=""; [ "$STUDY_MODEL" != opus55 ] && of_model="_$STUDY_MODEL"
 objs=""; [ "$count" != none ] && objs=" ($count objects)"
 for item in "$@"; do
   IFS=: read -r run method k seed <<< "$item"
   if [ "$k" -gt 1 ]; then
     items=(); for i in $(seq 1 "$k"); do items+=("$method-p$i:$seed:approach_$i"); done
-    tag="${method#opus55-div}"
+    tag="${method#"$STUDY_MODEL"-div}"
     grid "$short: one run asked for $k different strategies$objs" \
-      "${short}_diverse${tag}_grid.mp4" "${items[@]}"
+      "${short}_diverse${tag}${of_model}_grid.mp4" "${items[@]}"
   fi
 done
 # Grids of the first 3, 5, 7 and 10 single runs, once they all exist.
@@ -76,10 +78,10 @@ SEEDS=(42 424 4422 444 4242 222 24 2424 4224 2244)
 for n in 3 5 7 10; do
   singles=()
   for s in "${SEEDS[@]:0:$n}"; do
-    [ -d "$L/runs/opus55/$short/seed$s" ] && singles+=("opus55:$s:seed $s")
+    [ -d "$L/runs/$STUDY_MODEL/$short/seed$s" ] && singles+=("$STUDY_MODEL:$s:seed $s")
   done
-  if [ ${#singles[@]} -eq "$n" ] && [ ! -f "$V/${short}_single${n}_grid.mp4" ]; then
-    grid "$short: $n independent single-policy runs$objs" "${short}_single${n}_grid.mp4" "${singles[@]}"
+  if [ ${#singles[@]} -eq "$n" ] && [ ! -f "$V/${short}_single${n}${of_model}_grid.mp4" ]; then
+    grid "$short: $n independent single-policy runs$objs" "${short}_single${n}${of_model}_grid.mp4" "${singles[@]}"
   fi
 done
 echo "$(date +%H:%M) post-processed $short: $*"
