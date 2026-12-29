@@ -44,6 +44,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pandas as pd
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 from omegaconf import OmegaConf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -52,6 +54,9 @@ from study_models import (  # type: ignore[import-not-found]  # noqa: E402
     model_of_method,
     study_models,
 )
+
+# pylint: disable-next=wrong-import-position
+from robocode.utils.backends.codex import time_split  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = REPO / "outputs" / "local_runs_data" / "data"
@@ -656,6 +661,13 @@ def run_tables(
         for k_, v in agent.items()
         if k_.startswith("gen_") and not isinstance(v, (dict, list))
     }
+    codex_sessions = sandbox / ".agent_sessions" / "codex"
+    if (
+        cfg.approach.backend.get("backend") == "codex"
+        and not sessions
+        and gen.get("gen_model_wait_time_s") is None
+    ):  # a run from before the Codex backend measured these times
+        gen |= {f"gen_{k_}": v for k_, v in (time_split(codex_sessions) or {}).items()}
     run = {
         "run_id": run_id,
         "method_id": method_id,
@@ -816,6 +828,37 @@ def remote_tables() -> dict[str, pd.DataFrame]:
     return out
 
 
+def published_schemas() -> dict[str, pa.Schema]:
+    """The columns and types of each table on the Hub (from its first file)."""
+    files = hub_files(tuple(f"data/{table}" for table in TABLES))
+    out: dict[str, pa.Schema] = {}
+    for name, blob in sorted(files.items()):
+        table = name.split("/")[1]
+        if name.endswith(".parquet") and table not in out:
+            out[table] = pq.read_schema(cached_download(name, blob))
+    return out
+
+
+def as_published(frame: pd.DataFrame, schema: pa.Schema, table: str) -> pa.Table:
+    """*frame* with the columns and types of *schema*; missing columns are empty.
+
+    The files of one table must have the same columns and types: the ``datasets``
+    library takes them from the first file and cannot read another file that differs.
+    """
+    schema = schema.remove_metadata()
+    extra = sorted(set(frame.columns) - set(schema.names))
+    if extra:
+        raise SystemExit(f"{table}: columns that the Hub does not have: {extra}")
+    columns = []
+    for field in schema:
+        if field.name not in frame or frame[field.name].isna().all():
+            columns.append(pa.nulls(len(frame), field.type))
+        else:
+            values = pa.Array.from_pandas(frame[field.name])
+            columns.append(values.cast(field.type))
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
 # --- card ----------------------------------------------------------------------
 
 CARD_HEAD = """---
@@ -846,11 +889,13 @@ configs:
 
 # Diverse strategies from one coding agent
 
-A coding agent (Claude Code, Opus 5.5) writes Python policies for robot tasks of
+A coding agent writes Python policies for robot tasks of
 [KinDER](https://github.com/Princeton-Robot-Planning-and-Learning/kindergarden), in
 the strict black box of [robocode](https://github.com/tomsilver/robocode): it sees
 the task only through a simulator server (GPU batches, MuJoCo Warp), and its policy
-may import only the standard library, numpy and scipy.
+may import only the standard library, numpy and scipy. The agent is Claude Code with
+Opus 5.5 (`opus55`) or Codex with GPT-6.3 Astra (`astra63`); the column `model` of
+`runs` has the exact model.
 
 The study compares K independent runs of the default agent (`opus55`, one policy
 each) with one run that must write K policies with "different strategies"
@@ -870,7 +915,8 @@ the run ID for one policy, and `<run_id>-p<i>` for `approach_<i>.py` of K polici
 - `runs`: condition, mean and best solve rate of the policies, cost and usage
   (`agent_cost_usd`, `gen_*`), evaluation settings (`eval_*`), `note`.
 - `policies`: the held-out results of each policy file.
-- `episodes`: each held-out episode of each policy.
+- `episodes`: each held-out episode of each policy. `crashed`, `error`, `timed_out`
+  and `wall_capped` are empty for an episode without a crash or a time-out.
 - `commits`: each commit of the sandbox, with its patch (cut at 1 MB).
 - `programs`: each `.py` file of the sandbox at the last commit.
 
@@ -936,9 +982,10 @@ def card(runs: pd.DataFrame, policies: pd.DataFrame) -> str:
             f"{pd.to_numeric(sub.best_policy_solve_rate).mean():.2f} |"
         )
     others = runs[runs.method_id.map(model_of_method) != "opus55"]
-    if len(others):  # the text above names only Opus 5.5
+    if len(others):
         names = others.model.groupby(others.method_id.map(model_of_method)).first()
-        lines += ["", "Other models, with the same method names:"]
+        lines += ["", "Other models, with the same method names (compare the same "]
+        lines[-1] += "environments and seeds: they may have fewer runs):"
         lines += [f"- `{tag}`: {model}" for tag, model in names.items()]
     envs = ", ".join(f"`{e}`" for e in sorted(runs.environment.unique()))
     body = "\n".join(lines)
@@ -1076,6 +1123,7 @@ def build(
             of_run.setdefault(row["run_id"], []).append(pid)
         pack_traces(out / "traces", of_run)
 
+    schemas = published_schemas() if remote else {}
     for table, rows in tables.items():
         if not rows:
             continue  # no episodes: every run of the batch is pending
@@ -1085,7 +1133,10 @@ def build(
                 frame[column] = frame[column].astype("float64")
         path = out / "data" / table / f"{batch}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
-        frame.to_parquet(path, index=False)
+        if table in schemas:
+            pq.write_table(as_published(frame, schemas[table], table), path)
+        else:
+            frame.to_parquet(path, index=False)
     new_runs = pd.DataFrame(tables["runs"])
     new_policies = pd.DataFrame(tables["policies"])
     all_runs = pd.concat(

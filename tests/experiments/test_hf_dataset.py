@@ -5,6 +5,8 @@ import json
 import zipfile
 from pathlib import Path
 
+import pandas as pd
+import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 
 SCRIPT = (
@@ -110,3 +112,26 @@ def test_pack_traces(hf, tmp_path) -> None:
     assert hf.verify_tree(root, secrets) == []
     hf.write_trace_zip(root / "x.zip", [("a/meta.json", b'{"s": 8675309}')])
     assert hf.verify_tree(root, secrets) == [f"{root / 'x.zip'}:a/meta.json (seed)"]
+
+
+def test_tables_keep_the_published_format(hf) -> None:
+    """A new file of a table gets the columns and types of the file on the Hub."""
+    schema = pa.schema(
+        [
+            ("run_id", pa.large_string()),
+            ("num_steps", pa.float64()),
+            ("crashed", pa.bool_()),
+            ("error", pa.large_string()),
+        ]
+    )
+    frame = pd.DataFrame({"num_steps": [3, 4], "run_id": ["a", "b"]})
+    table = hf.as_published(frame, schema, "episodes")
+    assert table.schema.equals(schema)
+    assert table.to_pylist()[1] == {
+        "run_id": "b",
+        "num_steps": 4.0,
+        "crashed": None,
+        "error": None,
+    }
+    with pytest.raises(SystemExit, match="new_column"):
+        hf.as_published(frame.assign(new_column=1), schema, "episodes")

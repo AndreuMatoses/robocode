@@ -11,6 +11,7 @@ import signal
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -19,6 +20,7 @@ from omegaconf import DictConfig
 from robocode.mcp import MCP_HTTP_PORT, MCP_SERVER_NAME, setup_mcp_config
 from robocode.utils.backends.agent_files import build_agents_md
 from robocode.utils.backends.base import AgentBackend, read_stderr
+from robocode.utils.backends.claude import _tool_timing_category
 from robocode.utils.codex_auth import sandbox_codex_sessions
 from robocode.utils.sandbox_types import SandboxConfig, _StreamParseResult
 
@@ -87,6 +89,95 @@ def last_rate_limits(session_root: Path) -> dict[str, Any] | None:
                     newest, found = stamp, limits
                 break
     return found
+
+
+def _union(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Sorted spans without overlaps."""
+    out: list[tuple[float, float]] = []
+    for start, end in sorted(s for s in spans if s[1] > s[0]):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def _plain_python(command: str) -> str:
+    """*command* with its Python calls in the form that the timing rules know.
+
+    Codex often writes ``py=/path/python; $py test.py``, a loop (``do python ...``) or
+    ``VAR=1 python ...``."""
+    for name, path in re.findall(r"\b(\w+)=(\S*python3?)(?=[\s;&]|$)", command):
+        command = re.sub(
+            rf"\$(?:{name}\b|{{{name}}})", path.replace("\\", r"\\"), command
+        )
+    return re.sub(
+        r"(^|[;&|(]|\bdo\s)\s*(?:\w+=\S*\s+)*(?=\S*python3?\s)",
+        r"\1; ",
+        command,
+        flags=re.MULTILINE,
+    )
+
+
+def time_split(session_root: Path, since: float = 0.0) -> dict[str, float] | None:
+    """The seconds of model wait, experiments and other tools in the session files.
+
+    The same meaning as in the Claude backend: time with an open tool call (of the
+    agent or a subagent) is experiment time while a rollout or a test runs in it, and
+    other tool time if not. The rest is model wait, also when a command goes on in the
+    background. Only events from *since* on (epoch seconds) count."""
+    stamps: list[float] = []
+    calls: dict[str, float] = {}
+    outputs: dict[str, float] = {}
+    experiments: list[tuple[float, float]] = []
+    for path in session_root.rglob("*.jsonl"):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+                stamp = datetime.fromisoformat(event["timestamp"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                continue
+            payload = event.get("payload")
+            if stamp < since or not isinstance(payload, dict):
+                continue
+            stamps.append(stamp)
+            kind = payload.get("type")
+            if kind in ("custom_tool_call", "function_call"):
+                # the other tools start, message or wait for subagents: model time
+                if payload.get("name") in ("exec", "exec_command", "write_stdin"):
+                    known = calls.get(payload["call_id"], stamp)
+                    calls[payload["call_id"]] = min(known, stamp)
+            elif kind in ("custom_tool_call_output", "function_call_output"):
+                known = outputs.get(payload["call_id"], stamp)
+                outputs[payload["call_id"]] = min(known, stamp)
+            elif kind == "item_completed":
+                item = payload.get("item") or {}
+                if item.get("type") == "CommandExecution":
+                    command = item.get("command") or [""]
+                    text = command if isinstance(command, str) else command[-1]
+                    block = {"name": "Bash", "input": {"command": _plain_python(text)}}
+                elif item.get("type") == "McpToolCall":
+                    block = {"name": str(item.get("tool"))}
+                else:
+                    continue
+                if _tool_timing_category(block) == "experiment":
+                    start, end = payload["started_at_ms"], payload["completed_at_ms"]
+                    experiments.append((start / 1000, end / 1000))
+    if not stamps:
+        return None
+    last = max(stamps)
+    tools = _union([(t, outputs.get(c, last)) for c, t in calls.items()])
+    tool_time = sum(end - start for start, end in tools)
+    experiment = sum(
+        max(0.0, min(end, e_end) - max(start, e_start))
+        for start, end in tools
+        for e_start, e_end in _union(experiments)
+    )
+    return {
+        "model_wait_time_s": last - min(stamps) - tool_time,
+        "experiment_time_s": experiment,
+        "other_tool_time_s": tool_time - experiment,
+    }
 
 
 class CodexBackend(AgentBackend):
@@ -294,6 +385,7 @@ class CodexBackend(AgentBackend):
         monitor_ready = threading.Event()
         monitor_stop = threading.Event()
         monitor_started = time.monotonic()
+        session_start = time.time()
         initial_responses = len(self._response_usages)
         kill_lock = threading.Lock()
         killed = False
@@ -504,6 +596,11 @@ class CodexBackend(AgentBackend):
             used = latest_usage.get(key, 0) - previous.get(key, 0)
             if used > 0:
                 run_usage[key] = used
+        split = (
+            time_split(self._session_root, since=session_start)
+            if self._session_root is not None
+            else None
+        ) or {}
         return _StreamParseResult(
             is_error=is_error,
             error_text=error_text,
@@ -519,6 +616,9 @@ class CodexBackend(AgentBackend):
             num_tool_calls=num_tool_calls,
             turn_limit_hit=turn_limit_hit,
             cli_duration_ms=int((time.monotonic() - started) * 1000),
+            model_wait_time_s=split.get("model_wait_time_s"),
+            experiment_time_s=split.get("experiment_time_s"),
+            other_tool_time_s=split.get("other_tool_time_s"),
             stop_reason=stop_reason,
             model_usage=dict(run_usage),
         )
