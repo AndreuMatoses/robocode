@@ -56,7 +56,10 @@ from study_models import (  # type: ignore[import-not-found]  # noqa: E402
 )
 
 # pylint: disable-next=wrong-import-position
-from robocode.utils.backends.codex import time_split  # noqa: E402
+from robocode.utils.backends.codex import (  # noqa: E402
+    last_turn_failed,
+    time_split,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = REPO / "outputs" / "local_runs_data" / "data"
@@ -1053,6 +1056,10 @@ def build(
         results = _json(run_dir.with_name(run_dir.name + "-fulleval") / "results.json")
         if not eval_finished(results) and not pending:
             print(f"skip {run_dir.name}: no finished full evaluation", flush=True)
+            continue
+        cut = last_turn_failed(run_dir / "stream.jsonl")
+        if cut is not None:
+            print(f"skip {run_dir.name}: its session was cut off ({cut[:150]})")
             continue
         if with_traces:
             files = (

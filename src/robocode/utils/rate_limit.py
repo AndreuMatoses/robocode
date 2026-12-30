@@ -500,7 +500,7 @@ def run_with_rate_limit_retry(
             ]
             api_error_retries += 1
             logger.warning(
-                "Claude reported a transient API error (%s); resuming with remaining "
+                "The model API reported a transient error (%s); resuming with remaining "
                 "budget in %d s (attempt %d/%d).",
                 result.error,
                 wait_secs,

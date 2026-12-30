@@ -35,6 +35,13 @@ _RATE_LIMIT_RE = re.compile(
 _USAGE_LIMIT_RE = re.compile(r"hit your usage limit|usage limit has been reached", re.I)
 # A limit that resets later than this ends the session instead of a wait in it.
 _MAX_LIMIT_WAIT_S = 5.5 * 3600
+# Too many requests at once, a server error, or a lost connection. The CLI repeats some
+# of these requests, but not a 429; then its session ends.
+_TRANSIENT_API_ERROR_RE = re.compile(
+    r"last status: (?:429|5\d\d)|unexpected status (?:429|5\d\d)"
+    r"|stream disconnected before completion|error sending request",
+    re.IGNORECASE,
+)
 _OUTPUT_TOKEN_LIMIT_RE = re.compile(r"(?:maximum output|max output|output token)", re.I)
 _PROMPT_TOO_LONG_RE = re.compile(r"(?:prompt is too long|context length)", re.I)
 
@@ -59,6 +66,32 @@ def _tokens_cost(usage: dict[str, int], rates: dict[str, float]) -> float:
         + cached * rates["cached"]
         + usage.get("output_tokens", 0) * rates["output"]
     ) / 1_000_000
+
+
+def last_turn_failed(stream_log: Path) -> str | None:
+    """The error of the last turn in a ``stream.jsonl``; None if the turn did not fail.
+
+    Such a session was cut off: its policy can look complete, but the agent did not
+    end its work. (A stop at the budget has no failed turn.)"""
+    failed: str | None = None
+    try:
+        lines = stream_log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if '"turn.' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+            text = error.get("message") if isinstance(error, dict) else error
+            failed = str(text or "unknown error")
+        elif event.get("type") in ("turn.started", "turn.completed"):
+            failed = None
+    return failed
 
 
 def last_rate_limits(session_root: Path) -> dict[str, Any] | None:
@@ -372,6 +405,7 @@ class CodexBackend(AgentBackend):
         error_text: str | None = None
         rate_limit_reset: str | None = None
         usage_limit_hit = False
+        api_error_hit = False
         num_turns = 0
         num_tool_calls = 0
         turn_limit_hit = False
@@ -462,6 +496,8 @@ class CodexBackend(AgentBackend):
                 "mcp_tool_call",
             }:
                 num_tool_calls += 1
+            elif message_type == "turn.completed":
+                api_error_hit = False
             elif message_type in {"turn.failed", "error", "fatal"} or (
                 message_type == "item.completed" and item.get("type") == "error"
             ):
@@ -481,6 +517,8 @@ class CodexBackend(AgentBackend):
                     elif _USAGE_LIMIT_RE.search(error_text):
                         usage_limit_hit = True
                         rate_limit_reset = self._limit_reset()
+                    elif _TRANSIENT_API_ERROR_RE.search(error_text):
+                        api_error_hit = True
                     output_token_limit_hit = bool(
                         _OUTPUT_TOKEN_LIMIT_RE.search(error_text)
                     )
@@ -609,6 +647,7 @@ class CodexBackend(AgentBackend):
             rate_limit_reset=rate_limit_reset,
             output_token_limit_hit=output_token_limit_hit,
             prompt_too_long_hit=prompt_too_long_hit,
+            api_error_hit=api_error_hit and stop_reason is None,
             unconfirmed_solution=unconfirmed_solution,
             input_tokens=max(input_tokens - cached_tokens, 0),
             output_tokens=output_tokens,

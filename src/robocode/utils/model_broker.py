@@ -12,10 +12,12 @@ import binascii
 import http.client
 import json
 import os
+import random
 import re
 import socketserver
 import ssl
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -69,6 +71,24 @@ CODEX_RESPONSE_PREFIX = "x-codex-"
 CODEX_LITE_HEADER = "x-openai-internal-codex-responses-lite"
 # The ChatGPT endpoint refuses new models for an unknown or old CLI version.
 _CODEX_AGENT_RE = re.compile(r"codex_[a-z_]+/(\d{1,4}\.\d{1,4}\.\d{1,4})[ ]")
+
+
+# Answers that the broker waits out for Codex, which ends its session at a 429: too many
+# requests at once, or a server error. An account at its usage limit is not one of them.
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504, 529})
+RETRY_WAIT_S = 240.0  # in all for one request; the agent only sees a slow answer
+_USAGE_LIMIT_BODY = re.compile(rb"usage_limit|usage_not_included|insufficient_quota")
+
+
+def retry_wait(attempt: int, retry_after: str | None) -> float:
+    """Seconds until the next try: what the server asks for, or 4, 8, 16, 32, 60, with
+    some chance, so that the agents of an account do not come back together."""
+    wait = min(4.0 * 2**attempt, 60.0)
+    try:
+        wait = max(wait, float(retry_after or 0))
+    except ValueError:  # an HTTP date
+        pass
+    return wait * random.uniform(1.0, 1.5)
 
 
 class BrokerPolicyError(ValueError):
@@ -517,18 +537,33 @@ class _Handler(BaseHTTPRequestHandler):
             **provider.headers,
             **session_headers,
         }
-        conn = http.client.HTTPSConnection(
-            provider.host, timeout=120, context=ssl.create_default_context()
-        )
         started = False
+        waited, attempt = 0.0, 0
         try:
-            conn.request(
-                "POST",
-                provider.base_path + self.path[len("/v1") :],
-                body=raw,
-                headers=headers,
-            )
-            response = conn.getresponse()
+            while True:
+                conn = http.client.HTTPSConnection(
+                    provider.host, timeout=120, context=ssl.create_default_context()
+                )
+                conn.request(
+                    "POST",
+                    provider.base_path + self.path[len("/v1") :],
+                    body=raw,
+                    headers=headers,
+                )
+                response = conn.getresponse()
+                refused = b""
+                if provider.protocol != "responses" or (
+                    response.status not in RETRY_STATUS
+                ):
+                    break
+                refused = response.read(65536)
+                wait = retry_wait(attempt, response.getheader("Retry-After"))
+                if _USAGE_LIMIT_BODY.search(refused) or waited + wait > RETRY_WAIT_S:
+                    break
+                self.server.record(self.path, response.status, "retried")
+                conn.close()
+                time.sleep(wait)
+                waited, attempt = waited + wait, attempt + 1
             if 300 <= response.status < 400:
                 self._reject(502, "upstream redirect forbidden")
                 return
@@ -550,6 +585,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             started = True
+            self.wfile.write(refused)
             while chunk := response.read1(65536):
                 self.wfile.write(chunk)
                 self.wfile.flush()

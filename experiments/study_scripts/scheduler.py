@@ -60,7 +60,7 @@ from study_models import (  # type: ignore[import-not-found]
     current_model,
 )
 
-from robocode.utils.backends.codex import last_rate_limits
+from robocode.utils.backends.codex import last_rate_limits, last_turn_failed
 from robocode.utils.codex_auth import login_hours_left
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -741,7 +741,12 @@ class Scheduler:
                     f"before any policy file (moved to {moved}); it starts again"
                 )
             return
-        if results is not None and cost is not None and cost >= 0.5:
+        cut = (
+            last_turn_failed(run.folder / "stream.jsonl")
+            if results is not None and MODEL.provider == "codex"
+            else None
+        )
+        if cut is None and results is not None and cost is not None and cost >= 0.5:
             run.cost = cost
             run.agent_s = time.time() - (run.started or time.time())
             if alive:
@@ -766,6 +771,8 @@ class Scheduler:
         if alive:
             return
         reason = crash_reason(run) if results is None else f"no session (cost {cost})"
+        if cut is not None:  # the preliminary evaluation ran on unfinished policies
+            reason = f"the session was cut off (cost {cost}): {cut[:150]}"
         if results is None and session_ended(run) and not run.attempts.get("finish"):
             self.event(f"CRASH evaluation of agent run {run.name}: {reason}")
             started = run.started
