@@ -6,6 +6,7 @@
 # Usage: run_continue.sh <run> <env config> <k> <budget> <seed> [note file] [override ...]
 #   note file: default experiments/continue_notes/interrupted_subagents.md
 #   The earlier run needs at least one policy file.
+#   PRELIM_EPISODES (environment): as in run_agent.sh
 #   CONT_NAME: the folder of the new session (default: <run>-cont)
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -24,7 +25,7 @@ login_agent
   approach.blackbox=true approach.blackbox_strict=true \
   batch_env.agent=true batch_env.eval=true batch_env.max_worlds=512 \
   replicate_seed="${seed}" eval_seed="$(cat "$EVAL_SEED_FILE")" \
-  num_eval_tasks=10 eval_timeout=60 determinism_check_num_episodes=0 \
+  num_eval_tasks="${PRELIM_EPISODES:-10}" eval_timeout=60 determinism_check_num_episodes=0 \
   ${IMAGE_ARGS[@]+"${IMAGE_ARGS[@]}"} "$@" \
   hydra.run.dir="outputs/${name}" > "outputs/${name}.log" 2>&1
 logout_agent

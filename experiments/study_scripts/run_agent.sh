@@ -11,6 +11,8 @@
 #       'approach.diversity_qualifier="semantically different"'
 #   run_agent.sh sprout_shelf3d sprout-shelf-single 1 50 42 'strict_extra_packages=[torch]' \
 #       strict_image=robocode-strict-blackbox-torch max_steps=3000
+# PRELIM_EPISODES (environment): episodes per policy of the preliminary evaluation
+#   (default: 10). With 1 it is only a check that the policies run.
 # Prints "<time> done <run>" at the end (run_queue.sh and driver.sh read it).
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -27,7 +29,7 @@ login_agent
   approach.blackbox=true approach.blackbox_strict=true \
   batch_env.agent=true batch_env.eval=true batch_env.max_worlds=512 \
   replicate_seed="${seed}" eval_seed="$(cat "$EVAL_SEED_FILE")" \
-  num_eval_tasks=10 eval_timeout=60 determinism_check_num_episodes=0 \
+  num_eval_tasks="${PRELIM_EPISODES:-10}" eval_timeout=60 determinism_check_num_episodes=0 \
   ${IMAGE_ARGS[@]+"${IMAGE_ARGS[@]}"} "$@" \
   hydra.run.dir="outputs/${name}" > "outputs/${name}.log" 2>&1
 logout_agent

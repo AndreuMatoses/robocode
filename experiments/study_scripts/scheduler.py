@@ -97,6 +97,9 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "agent_gb": 8.0,  # expected peak of one agent run (its processes + container)
     "floor_gb": 8.0,  # free memory to keep after all reserves
     "agent_gap_s": 240,  # time between two starts of agent runs
+    # scenario -> episodes per policy of the preliminary evaluation (default: 10); 1 is
+    # only a check that the policies run, for scenarios that fill the GPU for hours
+    "prelim_episodes": {},
     "min_gpu_free_mb": 12000,  # free GPU memory to start an agent run
     "max_evals": 2,
     "eval_gb": 8.0,
@@ -785,7 +788,11 @@ class Scheduler:
             started = run.started
             run.attempts["finish"] = 1
             run.attempts["agent"] -= 1  # not a new session
-            self.start(run, [PYTHON, str(SCRIPTS / "finish_run.py"), *run_args(run)])
+            self.start(
+                run,
+                [PYTHON, str(SCRIPTS / "finish_run.py"), *run_args(run)],
+                self.prelim_env(run),
+            )
             run.started = started
             return
         if run.boot != self.boot:
@@ -795,6 +802,11 @@ class Scheduler:
         self.crashes.append(time.time())
         self.event(f"CRASH agent {run.name}: {reason} (moved to {moved})")
         self.retry(run, reason)
+
+    def prelim_env(self, run: Run) -> dict[str, str]:
+        """The length of the preliminary evaluation, if limits.json sets it."""
+        episodes = self.limits["prelim_episodes"].get(run.scenario)
+        return {} if episodes is None else {"PRELIM_EPISODES": str(int(episodes))}
 
     def continue_later(self, run: Run) -> None:
         """Keep the cut session as ``<run>-s<n>``; the run continues it later."""
@@ -1137,6 +1149,7 @@ class Scheduler:
         run.account = account
         # The scheduler has checked the memory, so the guards of run_agent.sh are off.
         env = {
+            **self.prelim_env(run),
             "MIN_HOST_FREE_GB": "0",
             "MIN_GPU_FREE_MB": "0",
             "ROBOCODE_CONTAINER_MEMORY": str(self.limits["container_memory"]),

@@ -87,6 +87,20 @@ def test_paid_credits_carry_a_full_limit(load, tmp_path, credit, status) -> None
     assert sched.codex_limit_event(tmp_path)["status"] == status
 
 
+def test_short_preliminary_evaluation(load) -> None:
+    """limits.json shortens it for the named scenarios only."""
+    sched = load("astra63")
+    scheduler = sched.Scheduler([])
+    scheduler.limits["prelim_episodes"] = {"scooppour": 1}
+    for label, env in (
+        ("scooppour-single", {"PRELIM_EPISODES": "1"}),
+        ("scooppour-diverse3", {"PRELIM_EPISODES": "1"}),
+        ("sortcluttered-single", {}),
+    ):
+        run = sched.Run("p", ["env", label, "1", "15", "42"])
+        assert scheduler.prelim_env(run) == env
+
+
 def test_no_run_with_a_login_that_ends_soon(load, tmp_path) -> None:
     """Agents cannot refresh their login, so it must last for the whole run."""
     sched = load("astra63")

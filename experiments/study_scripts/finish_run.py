@@ -114,7 +114,8 @@ def main() -> None:
     command += ["batch_env.eval=true", "batch_env.max_worlds=512"]
     command += [f"replicate_seed={args.seed}"]
     command += [f"eval_seed={Path(seed_file).read_text(encoding='utf-8').strip()}"]
-    command += ["num_eval_tasks=10", "eval_timeout=60"]
+    episodes = os.environ.get("PRELIM_EPISODES", "10")
+    command += [f"num_eval_tasks={episodes}", "eval_timeout=60"]
     command += ["determinism_check_num_episodes=0", *args.overrides]
     command += [f"hydra.run.dir={work}"]
     if not (work / "results.json").exists():  # else from an earlier attempt
