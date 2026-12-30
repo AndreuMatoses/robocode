@@ -1,0 +1,8 @@
+# Astra 6.3: queued runs of astra63_main.txt that moved to the Alienware on Dec 30 2026
+# (limit "elsewhere" on the main computer). <env config> <label> <k> <budget> <seed>
+scooppour3d_generalized scooppour-diverse8 8 50 4422
+sweepsimple3d_generalized sweepsimple-diverse8 8 50 4422
+scooppour3d_generalized scooppour-diverse9 9 50 4422
+sweepsimple3d_generalized sweepsimple-diverse9 9 50 4422
+scooppour3d_generalized scooppour-diverse10 10 50 4422
+sweepsimple3d_generalized sweepsimple-diverse10 10 50 4422
