@@ -477,7 +477,10 @@ def last_limit_event(run: Run) -> dict[str, Any] | None:
 
 def codex_limit_event(sessions: Path) -> dict[str, Any] | None:
     """The fullest limit of the account in the Codex session files, with the names of
-    the Claude events."""
+    the Claude events.
+
+    An account with paid credits can go on at a full limit, so it is not "rejected".
+    """
     limits = last_rate_limits(sessions) or {}
     windows = [w for w in (limits.get("primary"), limits.get("secondary")) if w]
     windows = [w for w in windows if w.get("used_percent") is not None]
@@ -486,13 +489,17 @@ def codex_limit_event(sessions: Path) -> dict[str, Any] | None:
     full = max(windows, key=lambda w: float(w["used_percent"]))
     minutes = int(full.get("window_minutes") or 0)
     used = float(full["used_percent"]) / 100
+    credit = limits.get("credits") or {}
+    paid = bool(credit.get("unlimited")) or (
+        bool(credit.get("has_credits")) and float(credit.get("balance") or 0) > 0
+    )
     return {
         "utilization": used,
         "rateLimitType": {300: "five_hour", 10080: "seven_day"}.get(
             minutes, f"{minutes}-minute"
         ),
         "resetsAt": full.get("resets_at") or 0,
-        "status": "rejected" if used >= 1 else "allowed",
+        "status": "rejected" if used >= 1 and not paid else "allowed",
     }
 
 
@@ -865,7 +872,9 @@ class Scheduler:
             used = info.get("utilization")
             kind = info.get("rateLimitType")
             reset = info.get("resetsAt") or 0
-            if info.get("status") == "rejected":
+            # Paid credits can carry a full limit; a run that sleeps shows they do not.
+            refused = used is not None and used >= 1 and rate_limited(run)
+            if info.get("status") == "rejected" or refused:
                 if self.blocked.get(account, [0])[0] < float(reset):
                     self.block_account(run)
                 continue

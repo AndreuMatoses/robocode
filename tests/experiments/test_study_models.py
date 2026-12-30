@@ -67,6 +67,26 @@ def test_codex_limits(load, tmp_path) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "credit, status",
+    [
+        ({"has_credits": True, "unlimited": False, "balance": "16823.24"}, "allowed"),
+        ({"has_credits": True, "unlimited": False, "balance": "0"}, "rejected"),
+        ({"has_credits": False, "unlimited": False, "balance": None}, "rejected"),
+        (None, "rejected"),
+    ],
+)
+def test_paid_credits_carry_a_full_limit(load, tmp_path, credit, status) -> None:
+    """A full weekly limit stops new runs only when no paid credits are left."""
+    sched = load("astra63")
+    window = {"used_percent": 100.0, "window_minutes": 10080, "resets_at": 9}
+    limits = {"primary": window, "secondary": None, "credits": credit}
+    payload = {"type": "token_count", "rate_limits": limits}
+    line = json.dumps({"timestamp": "2", "type": "event_msg", "payload": payload})
+    (tmp_path / "a.jsonl").write_text(line + "\n")
+    assert sched.codex_limit_event(tmp_path)["status"] == status
+
+
 def test_no_run_with_a_login_that_ends_soon(load, tmp_path) -> None:
     """Agents cannot refresh their login, so it must last for the whole run."""
     sched = load("astra63")
