@@ -1,5 +1,7 @@
 # Opus 5.6 (STUDY_MODEL=opus56): the scenarios of full_design.txt that the Alienware runs, the
-# cheapest first. Agents first; the full evaluations come later.
+# cheapest first. Agents first; the full evaluations come later. The scenarios of
+# opus56_neuronic.txt are in `elsewhere` of the limits here, for as long as the cluster
+# runs them.
 # <env config> <label> <k> <budget> <seed> [hydra override ...]
 balancebeam3d balancebeam-single 1 15 42
 balancebeam3d balancebeam-single 1 15 424
