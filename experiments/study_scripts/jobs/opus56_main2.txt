@@ -1,0 +1,10 @@
+# Opus 5.6: balance beam runs that the main computer takes from opus56_alienware.txt
+balancebeam3d balancebeam-diverse2 2 20 424
+balancebeam3d balancebeam-diverse3 3 30 424
+balancebeam3d balancebeam-diverse4 4 40 424
+balancebeam3d balancebeam-diverse5 5 50 424
+balancebeam3d balancebeam-diverse6 6 50 424
+balancebeam3d balancebeam-diverse7 7 50 424
+balancebeam3d balancebeam-diverse8 8 50 424
+balancebeam3d balancebeam-diverse9 9 50 424
+balancebeam3d balancebeam-diverse10 10 50 424
