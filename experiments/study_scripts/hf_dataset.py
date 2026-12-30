@@ -55,11 +55,13 @@ from study_models import (  # type: ignore[import-not-found]  # noqa: E402
     study_models,
 )
 
-# pylint: disable-next=wrong-import-position
 from robocode.utils.backends.codex import (  # noqa: E402
     last_turn_failed,
     time_split,
 )
+
+# pylint: disable=wrong-import-position
+from robocode.utils.codex_auth import WITHHELD as LOGIN_WITHHELD  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = REPO / "outputs" / "local_runs_data" / "data"
@@ -176,7 +178,8 @@ def codex_tokens(paths: Iterable[Path] = CODEX_FILES) -> set[str]:
             values += [
                 tokens.get(k) for k in ("id_token", "access_token", "refresh_token")
             ]
-            out |= {v for v in values if v}
+            # a shared copy of a login has a placeholder in place of its refresh token
+            out |= {v for v in values if v and v != LOGIN_WITHHELD}
         elif text:
             out.add(text)
     return out

@@ -135,3 +135,14 @@ def test_tables_keep_the_published_format(hf) -> None:
     }
     with pytest.raises(SystemExit, match="new_column"):
         hf.as_published(frame.assign(new_column=1), schema, "episodes")
+
+
+def test_tokens_of_a_shared_login(hf, tmp_path) -> None:
+    """The placeholder of a withheld refresh token is a common word, not a secret."""
+    path = tmp_path / "auth.json"
+    tokens = {"access_token": "access-1", "refresh_token": hf.LOGIN_WITHHELD}
+    path.write_text(json.dumps({"OPENAI_API_KEY": None, "tokens": tokens}))
+    assert hf.codex_tokens([path]) == {"access-1"}
+    tokens["refresh_token"] = "refresh-1"
+    path.write_text(json.dumps({"tokens": tokens}))
+    assert hf.codex_tokens([path]) == {"access-1", "refresh-1"}
