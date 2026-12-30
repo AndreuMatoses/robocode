@@ -903,8 +903,8 @@ A coding agent writes Python policies for robot tasks of
 the strict black box of [robocode](https://github.com/tomsilver/robocode): it sees
 the task only through a simulator server (GPU batches, MuJoCo Warp), and its policy
 may import only the standard library, numpy and scipy. The agent is Claude Code with
-Opus 5.5 (`opus55`) or Codex with GPT-6.3 Astra (`astra63`); the column `model` of
-`runs` has the exact model.
+Opus 5.5 (`opus55`) or Opus 5.6 (`opus56`), or Codex with GPT-6.3 Astra (`astra63`);
+the column `model` of `runs` has the exact model.
 
 The study compares K independent runs of the default agent (`opus55`, one policy
 each) with one run that must write K policies with "different strategies"

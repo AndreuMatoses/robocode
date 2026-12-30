@@ -6,3 +6,4 @@
 # own (codex_login.sh), or a file with an API key (any other file name).
 opus55:claude_opus55:claude::~/.config/claude-lab/token
 astra63:codex_gpt63:codex:robocode-strict-blackbox-codex180:~/.config/codex-lab/auth.json
+opus56:claude_opus56:claude:robocode-strict-blackbox-cc355:~/.config/claude-personal/token

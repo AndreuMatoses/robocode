@@ -124,6 +124,10 @@ DEFAULT_LIMITS: dict[str, Any] = {
     # token file -> share (the stream reports the share only from 0.75 on)
     "usage_alert": 0.9,
     "account_until": {},  # token file -> epoch after which no new run uses it
+    # token file -> share of the weekly limit from which no new run starts; the running
+    # ones go on, so set it a little below the real cap (Claude Code 2.1.355 or later
+    # reports the share all the time)
+    "usage_stop": {},
     "agent_first": [],  # runs whose agent sessions start before all others
     # scenarios or run names that the scheduler of another computer runs: they do not
     # start here (a run that started here already stays here)
@@ -535,6 +539,8 @@ class Scheduler:
         # token file -> (time when its usage limit resets, kind of limit)
         self.blocked: dict[str, list[Any]] = {}
         self.account_use: dict[str, str] = {}  # token file -> last use, for status
+        # token file -> (share of the weekly limit, time when it resets)
+        self.week_use: dict[str, list[float]] = {}
         self.load_state()
         for run in self.runs.values():
             if run.stage == "failed" and run.note.startswith("CUT"):
@@ -555,6 +561,7 @@ class Scheduler:
             self.slow = set(state.get("slow", []))
             self.last_agent_start = state["last_agent_start"]
             self.blocked = state.get("blocked", {})
+            self.week_use = state.get("week_use", {})
 
     def save_state(self) -> None:
         """Write ``state.json`` in one step."""
@@ -568,6 +575,7 @@ class Scheduler:
                     "slow": sorted(self.slow),
                     "last_agent_start": self.last_agent_start,
                     "blocked": self.blocked,
+                    "week_use": self.week_use,
                 },
                 indent=1,
             )
@@ -844,13 +852,28 @@ class Scheduler:
                 continue
             if self.blocked.get(account, [0])[0] > time.time():
                 continue
-            if not self.login_lasts(account):
+            if not self.login_lasts(account) or self.at_usage_stop(account):
                 continue
             until = self.limits["account_until"].get(account)
             if until is not None and time.time() > float(until):
                 continue
             return account
         return None
+
+    def at_usage_stop(self, account: str) -> bool:
+        """The account has used the share of its weekly limit that the study may use."""
+        stop = self.limits["usage_stop"].get(account)
+        used, reset = self.week_use.get(account, (0.0, 0.0))
+        if stop is None or used < float(stop) or time.time() > reset:
+            return False
+        key = f"stop {account} {stop} {reset}"
+        if key not in self.announced:
+            self.announced.add(key)
+            self.event(
+                f"ALERT account {account_name(account)} has used {used:.0%} of its "
+                f"weekly limit (usage_stop {float(stop):.0%}): no new agent runs"
+            )
+        return True
 
     def login_lasts(self, account: str) -> bool:
         """A Codex login is valid for long enough to start a run with it."""
@@ -884,6 +907,15 @@ class Scheduler:
             used = info.get("utilization")
             kind = info.get("rateLimitType")
             reset = info.get("resetsAt") or 0
+            week = (info.get("unifiedWindows") or {}).get("seven_day") or {}
+            if week.get("utilization") is not None:
+                new = [float(week["utilization"]), float(week.get("resetsAt") or 0)]
+                old = self.week_use.get(account, [0.0, 0.0])
+                # the newest window, and in it the highest share of all running agents
+                self.week_use[account] = max(old, new, key=lambda u: (u[1], u[0]))
+                if used is None:
+                    used, reset = self.week_use[account]
+                    kind = "seven_day"
             # Paid credits can carry a full limit; a run that sleeps shows they do not.
             refused = used is not None and used >= 1 and rate_limited(run)
             if info.get("status") == "rejected" or refused:

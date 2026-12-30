@@ -101,6 +101,35 @@ def test_short_preliminary_evaluation(load) -> None:
         assert scheduler.prelim_env(run) == env
 
 
+def test_usage_stop(load, tmp_path) -> None:
+    """No new run starts from a share of the weekly limit until the limit resets."""
+    sched = load("opus56")
+    scheduler = sched.Scheduler([])
+    file = tmp_path / "claude-personal" / "token"
+    file.parent.mkdir()
+    file.write_text("x")
+    account = str(file)
+    scheduler.limits["accounts"] = [account]
+    scheduler.limits["usage_stop"] = {account: 0.8}
+    run = sched.Run("p", ["env", "dynamo-single", "1", "15", "42"], account=account)
+    reset = time.time() + 3600
+    events = []
+    scheduler.event = events.append
+    scheduler.running = lambda stage: [run] if stage == "agent" else []
+    for share, resets, expected in (
+        (0.79, reset, account),
+        (0.8, reset, None),
+        (0.75, reset, None),  # an older event of another agent
+        (0.02, reset + 9, account),  # the next week
+    ):
+        week = {"utilization": share, "resetsAt": resets}
+        info = {"status": "allowed", "unifiedWindows": {"seven_day": week}}
+        sched.last_limit_event = lambda _, info=info: info
+        scheduler.watch_usage()
+        assert scheduler.pick_account() == expected
+    assert sum("no new agent runs" in e for e in events) == 1
+
+
 def test_no_run_with_a_login_that_ends_soon(load, tmp_path) -> None:
     """Agents cannot refresh their login, so it must last for the whole run."""
     sched = load("astra63")
@@ -121,7 +150,8 @@ def test_data_set_names_and_keys(load) -> None:
     hf = importlib.import_module("hf_dataset")
     for method in ("opus55", "opus55-div3-p1", "astra63", "astra63-div10sem-p2"):
         assert hf.REGISTRY_METHOD.match(method)
-    assert not hf.REGISTRY_METHOD.match("opus56")
+    assert hf.REGISTRY_METHOD.match("opus56-div10")
+    assert not hf.REGISTRY_METHOD.match("opus57")
     secrets = hf.Secrets.__new__(hf.Secrets)
     secrets.tokens, secrets.eval_seed = {"x-token"}, "8675309"
     secrets.batch_seeds, secrets._cache = set(), None
