@@ -1,0 +1,5 @@
+# Opus 5.6: balance beam runs again (their GPU simulation broke on the Alienware)
+balancebeam3d balancebeam-diverse7 7 50 42
+balancebeam3d balancebeam-diverse8 8 50 42
+balancebeam3d balancebeam-diverse9 9 50 42
+balancebeam3d balancebeam-diverse10 10 50 42
