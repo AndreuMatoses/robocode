@@ -1,0 +1,11 @@
+# Opus 5.6: the K = 1 runs of scoop and pour (from opus56_alienware.txt), as far as the weekly limit allows
+scooppour3d_generalized scooppour-single 1 15 42
+scooppour3d_generalized scooppour-single 1 15 424
+scooppour3d_generalized scooppour-single 1 15 4422
+scooppour3d_generalized scooppour-single 1 15 444
+scooppour3d_generalized scooppour-single 1 15 4444
+scooppour3d_generalized scooppour-single 1 15 222
+scooppour3d_generalized scooppour-single 1 15 24
+scooppour3d_generalized scooppour-single 1 15 2424
+scooppour3d_generalized scooppour-single 1 15 4224
+scooppour3d_generalized scooppour-single 1 15 2244
