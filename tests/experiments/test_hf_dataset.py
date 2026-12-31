@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -75,6 +77,29 @@ def test_scrub_and_verify(hf, tmp_path) -> None:
         f"{root / 'b.txt'} (seed)",
         f"{root / 'notes.txt'} (token)",
     ]
+
+
+def test_leave_out_dumps(hf, tmp_path, monkeypatch) -> None:
+    """Large data files that git does not track stay out; everything else stays."""
+    monkeypatch.setattr(hf, "MAX_UNTRACKED_BYTES", 10)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    for name in ("table.npz", "dump.npz", "agent_log.txt"):
+        (sandbox / name).write_text("x" * 50)
+    (sandbox / "small.npz").write_text("x")
+    subprocess.run(["git", "init", "-q"], cwd=sandbox, check=True)
+    subprocess.run(["git", "add", "table.npz"], cwd=sandbox, check=True)
+    staged = tmp_path / "staged"
+    shutil.copytree(sandbox, staged, ignore=shutil.ignore_patterns(".git"))
+    hf.leave_out_dumps(sandbox, staged)
+    assert sorted(p.name for p in staged.iterdir()) == [
+        "agent_log.txt",
+        "left_out_files.txt",
+        "small.npz",
+        "table.npz",
+    ]
+    assert "50 dump.npz" in (staged / "left_out_files.txt").read_text()
+    assert (sandbox / "dump.npz").exists()
 
 
 def test_policy_ids(hf) -> None:

@@ -115,6 +115,9 @@ WITHHELD = "WITHHELD"
 SECRET_KEYS = {"eval_seed", "batch_seed", "mean_batch_seed"}
 PATCH_LIMIT = 1_000_000
 SKIP_NAMES = {"env_server_port", "__pycache__"}
+# data files of a sandbox that `leave_out_dumps` removes when git does not track them
+DUMP_SUFFIXES = {".npz", ".npy", ".pkl", ".pickle"}
+MAX_UNTRACKED_BYTES = 20_000_000
 
 # numeric columns of ``runs`` and ``policies`` that a pending run leaves empty
 RESULT_COLUMNS = {
@@ -328,11 +331,38 @@ def _copy_tree(src: Path, dst: Path, *, skip: set[str]) -> None:
     )
 
 
+def leave_out_dumps(sandbox: Path, staged: Path) -> None:
+    """Remove the large files that the agent never committed (dumps of simulation
+    states) from *staged*, a copy of *sandbox*. ``left_out_files.txt`` lists them."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=sandbox,
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.split("\0")
+    lines = []
+    for path in sorted(staged.rglob("*")):
+        name = str(path.relative_to(staged))
+        if path.is_symlink() or not path.is_file() or name in tracked:
+            continue
+        if path.suffix not in DUMP_SUFFIXES:
+            continue
+        size = path.stat().st_size
+        if size > MAX_UNTRACKED_BYTES:
+            lines.append(f"{size} {name}\n")
+            path.unlink()
+    if lines:
+        head = "# Large files that the agent did not commit (bytes, name)\n"
+        (staged / "left_out_files.txt").write_text(head + "".join(lines))
+
+
 def stage_run(run_dir: Path, stage: Path, secrets: Secrets) -> None:
     """Copy a run to *stage* without its seeds: the run folder (with the sandbox git
     history as ``sandbox.bundle``), ``fulleval/``, ``other_evals/<setting>/`` and
-    ``previous_sessions/<n>/``."""
+    ``previous_sessions/<n>/``. See also `leave_out_dumps`."""
     _copy_tree(run_dir, stage, skip=SKIP_NAMES)
+    leave_out_dumps(run_dir / "sandbox", stage / "sandbox")
     shutil.rmtree(stage / "sandbox" / ".git", ignore_errors=True)
     subprocess.run(
         ["git", "bundle", "create", str(stage / "sandbox.bundle"), "--all"],
