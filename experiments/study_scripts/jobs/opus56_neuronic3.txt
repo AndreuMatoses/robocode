@@ -1,0 +1,10 @@
+# Opus 5.6: rearrange runs that neuronic takes from opus56_main.txt
+rearrange3d rearrange-diverse2 2 20 424
+rearrange3d rearrange-diverse3 3 30 424
+rearrange3d rearrange-diverse4 4 40 424
+rearrange3d rearrange-diverse5 5 50 424
+rearrange3d rearrange-diverse6 6 50 424
+rearrange3d rearrange-diverse7 7 50 424
+rearrange3d rearrange-diverse8 8 50 424
+rearrange3d rearrange-diverse9 9 50 424
+rearrange3d rearrange-diverse10 10 50 424
